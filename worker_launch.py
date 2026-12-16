@@ -56,9 +56,9 @@ def _local_distill_yaml():
         local_yaml = Path.home() / "nidar_local" / "data_distill_local.yaml"
         local_yaml.write_text(_yaml.safe_dump(cfg))
         print(f"[worker] student data from LOCAL copy: {local_dir} ({_count(local_dir)} images)")
-        # .npy disk cache is now race-free (per-rank local dirs) and skips JPEG decode
-        # on every epoch after the first; affects only the student stage (teacher is done).
-        at.DATASET_CACHE = "disk"
+        # Keep cache OFF (local NVMe JPEG reads are fast; the .npy disk cache pushed
+        # worker RAM over the edge at epoch-1 validation spawn - 14 GB nodes OOM).
+        at.DATASET_CACHE = "off"
         return str(local_yaml)
 
     return _wrap
@@ -114,9 +114,10 @@ if int(os.environ.get("RANK", "0")) != 0:
     at.DATASET_CACHE = "off"
     print("[worker] cache mode: disk streaming (cache=False)")
 
-    # RTX 4070 node (i7-14700, 28 threads): more dataloader workers than the master can host.
+    # RTX 4070 node: 6 student workers (8 + validation spawn OOM-killed rank 1 at
+    # epoch-1 val on this 14 GB node - train workers stay resident during val).
     at.TEACHER_WORKERS = 8
-    at.STUDENT_WORKERS = 8
+    at.STUDENT_WORKERS = 6
 
 import cluster_launch
 

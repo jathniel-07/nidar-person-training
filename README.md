@@ -188,10 +188,18 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 
 `scripts/launch_rank.sh` wraps exactly this (env-driven, no hardcoded IPs/passwords).
 
-Key settings for the reference run: global batch 4 = **2 images/rank @1280 px**
+Key settings for the reference run: teacher global batch 4 = **2 images/rank @1280 px**
 (batch 4/rank OOMs on dense batches), `nbs=64` gradient accumulation, and the
 cluster's `no_sync` patch (gradients all-reduce only on optimizer-step micro-batches)
 so the GbE interconnect is not saturated every step.
+
+**Local distill copies (important for speed):** after the first pseudo-labelling,
+rsync `datasets/distill/` (~6 GB) to `~/nidar_local/distill/` on **each worker**.
+`worker_launch.py` then trains that rank from its local NVMe copy (auto-resyncing if
+the shared set is rebuilt) — reading JPEGs over sshfs (~35 MB/s + latency spikes)
+starves the dataloaders and stalls both ranks at sync points. Relaunches also reuse
+an existing distill build when its label count matches the merged train set and it is
+newer than the teacher checkpoint (delete `datasets/distill/` to force a rebuild).
 
 ### 6. Dashboard and GPU agents
 
@@ -233,6 +241,8 @@ units, install with `sudo systemctl enable`, done.
 | `TEACHER_BATCH_OVERRIDE` | Teacher global batch | `4` (=2/rank) |
 | `TEACHER_IMGSZ_OVERRIDE` | Teacher train size | `1280` |
 | `DATASET_CACHE` | `ram` / `disk` / `off` (stream) | `off` on workers |
+| `STUDENT_BATCH_OVERRIDE` | Student global batch (DDP splits per rank) | `16` (=8/rank) |
+| `KD_TEACHER_CHUNK_OVERRIDE` | Teacher micro-batch for online KD | `4` |
 | `DEPLOY_PROFILE` | Student deployment resolution | `max_range` (576×1024) |
 | `ROBOFLOW_API_KEY` | Roboflow dataset download | from roboflow.com |
 | `CLUSTER_NODES` | Dashboard cluster panel | `ip:role,ip:role,...` |
@@ -261,6 +271,11 @@ epoch 30, then a 20-epoch rect fine-tune kept only if val mAP improves.
   `dist.get_*`; `safe_val()` initializes the group from launcher env first.
 - **KD hooks under DDP** — callbacks receive the DDP wrapper; `_unwrap_ddp()` in
   `advance_training.py` must be used before touching `.model` / `init_criterion()`.
+- **RAM OOM at first validation spawn (14 GB nodes)** — train workers stay resident
+  while val workers spawn; batch 16 + 8+8 workers + `.npy` disk cache OOM-killed a
+  rank at epoch-1 validation (forkserver `pickle data was truncated` on the peer).
+  Reference configuration: 6 workers/rank, `DATASET_CACHE=off` with local NVMe copies,
+  plus a 16 GB swapfile (`vm.swappiness=10`) as a safety net.
 
 ## Data & licensing
 
