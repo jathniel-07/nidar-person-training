@@ -1,0 +1,18 @@
+# Data, checkpoints, logs, and local state — never commit these
+datasets/
+runs_person/
+runs/
+output/
+person_models/
+monitor/
+__pycache__/
+*.py[cod]
+*.pt
+*.onnx
+*.log
+.env
+*.pid
+status.json
+agent_log.md
+.vscode/
+.DS_Store

@@ -1,0 +1,18 @@
+[Unit]
+Description=NIDAR worker cluster setup (host route, GPU lock, CPU governor)
+After=network-online.target
+Wants=network-online.target
+# Edit the helper scripts (see scripts/systemd/README or the repo README):
+#  - /usr/local/bin/nidar-route.sh : ip route replace <MASTER_IP>/32 via <GATEWAY_IP> dev <IFACE>
+#  - /usr/local/bin/nidar-gpu.sh   : nvidia-smi -pm 1; nvidia-smi -lgc <MIN>,<MAX>
+#  - /usr/local/bin/nidar-cpu.sh   : set scaling_governor=performance (with retries)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/nidar-route.sh
+ExecStart=/usr/local/bin/nidar-gpu.sh
+ExecStart=/usr/local/bin/nidar-cpu.sh
+
+[Install]
+WantedBy=multi-user.target

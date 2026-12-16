@@ -1,0 +1,20 @@
+[Unit]
+Description=NIDAR sshfs project mount from dataset host (master)
+After=network-online.target nidar-cluster.service
+Requires=nidar-cluster.service
+Wants=network-online.target
+# Runs scripts/mount_master.sh in the foreground; systemd restarts the mount
+# if the link drops. Edit User= and the environment below for your setup.
+
+[Service]
+User=youruser
+Environment=MASTER_HOST=192.168.1.10
+Environment=MASTER_USER=youruser
+Environment=MASTER_PROJECT=/home/youruser/nidar_training
+Environment=LOCAL_MNT=/home/youruser/nidar-person-training
+ExecStart=/home/youruser/nidar-person-training/scripts/mount_master.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
