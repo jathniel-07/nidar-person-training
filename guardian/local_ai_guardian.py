@@ -125,7 +125,7 @@ WORKER_PROBE = r"""
 echo "UPTIME_P=$(uptime -p 2>/dev/null)"
 nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null | head -1
 free -m | awk 'NR==2{print "RAM_AVAIL_MB="$7} NR==3{print "SWAP_USED_MB="$3}'
-echo "MAIN_PROCS=$(pgrep -f '[w]orker_launch.py' | wc -l)"
+echo "MAIN_PROCS=$(pgrep -f 'python -u .*worker_launch[.]py' | wc -l)"
 echo "OOM_COUNT=$(echo PASS | sudo -S dmesg 2>/dev/null | grep -ci 'out of memory' || echo 0)"
 echo "LOAD=$(uptime | sed 's/.*load average: //')"
 df -h ~ | tail -1 | awk '{print "DISK_AVAIL="$4}'
