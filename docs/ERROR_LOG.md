@@ -241,6 +241,16 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
 - **Guardian note:** the guardian was paused during diagnosis; its overnight
   restart loop (41 executions, breaker-bounded) is fully logged in
   `guardian/guardian.log`. It resumes once a config passes epoch 1.
+- **Solo fallback (17 Dec):** the val-off DDP attempt still died at the epoch
+  transition, and a single-GPU run on worker1 then died silently during
+  student-dataloader creation (forkserver orphaned, no traceback, no OOM in
+  dmesg/journal) — the same forkserver-spawn context implicated in the DDP
+  lags. Relaunched solo with **dataloader workers = 0 everywhere**
+  (in-process loading; no forkserver spawn exists in its path), validation
+  back ON (safe single-rank). This is the currently-running configuration
+  while the DDP transition is diagnosed offline. Note: one DDP "bisect 2"
+  verdict was later found confounded — the solo launch overlapped it on
+  worker1 — so the no-sync-on config still owes one clean retest.
 - **Impact:** student training cannot pass epoch 1 until resolved; teacher artifacts
   and the distill set are unaffected and reused across attempts (~15 min overhead
   per attempt: merge + teacher eval; distill/pseudo-labels are reused).

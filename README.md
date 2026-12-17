@@ -135,7 +135,19 @@ Datasets (`insan`, `sard`, `visdrone`) auto-download from Roboflow into
 `datasets/raw/` on first run (requires `ROBOFLOW_API_KEY`). Local folder datasets can
 be added via `EXTRA_DATASETS` in `advance_training.py` (must contain `data.yaml`).
 
-### 4. Single-node smoke test (optional but recommended)
+### 4. Single-node fallback (works today, no DDP)
+
+`scripts/solo_train.py` runs the full student stage on **one** GPU (the DDP
+epoch-end desync in ERR-10 cannot occur single-rank): batch 16, KD on,
+validation on, dataloader workers 0 (in-process loading — see ERR-10/ERR-16),
+reusing your local distill copy if present. Slower than a healthy DDP pair,
+but it produces checkpoints today:
+
+```bash
+DATASET_CACHE=off python3 scripts/solo_train.py --yes --trust-teacher
+```
+
+### 5. Single-node smoke test (optional but recommended)
 
 ```bash
 python3 advance_training.py --yes --profile optimal_edge
