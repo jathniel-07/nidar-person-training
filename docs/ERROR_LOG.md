@@ -238,6 +238,23 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
   not killed at the old diagnostic 600 s. Guard-env semantics note:
   `CLUSTER_DISABLE_NO_SYNC_PATCH=0/false/no` must read as *enabled* — a plain
   truthiness check on `"0"` silently kept the patch off during one attempt.
+- **Root cause found (17 Dec, KD-guard attempt):** rank1's own log contained
+  three identical `torch.OutOfMemoryError` traces in the KD aligner
+  (`kl_div`, 384 MiB alloc failing with ~370 MiB free) — hidden from the shared
+  log by tee buffering in every earlier diagnosis. Rank1 runs ~2 GB hotter on
+  VRAM than rank0 at identical config (rect-shape order → fragmentation), so
+  it OOM-dies first at epoch tail; the peer then hangs at its next collective.
+  **Fix:** wrap the whole KD loss computation (aligner + head/DFL) in
+  `try/except torch.cuda.OutOfMemoryError` → free GPU, disable KD, continue on
+  GT loss. With batch 16 / chunk 2 this config completed epoch 1 (checkpoint
+  saved; master-eval P 0.276 · R 0.245 · mAP50 0.152 · mAP50-95 0.048).
+  Two companion bugs found in the same window: (a) Ultralytics TOCTOU race —
+  both ranks `results.csv.unlink()` at trainer init when the file pre-exists;
+  loser dies at startup (patched to `missing_ok=True` in `cluster_launch.py`);
+  (b) guardian probe counted dataloader workers as mains (blind to real deaths)
+  and once restarted a healthy rank on a single miscounted probe — probe now
+  matches only `python -u worker_launch.py`, and RANK_DEAD requires two
+  consecutive dead readings.
 - **Resolution (17 Dec, epoch 1 PASSES):** the lagging rank was dying of
   **CUDA OOM inside the KD criterion** (`F.kl_div` in `CWDFeatureAligner.forward`,
   captured traceback on worker2; 3 historical `OutOfMemoryError` traces were
