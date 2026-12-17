@@ -61,3 +61,13 @@ and `~/Documents/DEBUG_APPEND_LOG.md` (regenerate copies after updates).
   inserted; gpu_agent torch fallback for NVML mismatch (ERR-04: reboot fixed).
 - Student KD callback DDP-unwrap crash fixed (`_unwrap_ddp`); process-group
   reuse patch; safe_val lazy PG init; distill rank0-only build + token marker.
+
+## 2026-12-17 (evening) — living-document system + glossary expansion
+
+- DEBUG_EXPLAINED.docx regenerated with a full plain-language glossary
+  (every term: all-reduce, SeqNum, collectives, KD/CWD/DFL, workers,
+  forkserver/spawn, TOCTOU, swap thrash, etc.).
+- Generator moved to docs/make_debug_doc.py; it now auto-mirrors the docx to
+  ~/Documents/DEBUG_EXPLAINED.docx on this laptop (verified md5-identical).
+- DEBUG_APPEND_LOG.md started: append an entry every debugging session.
+- GitHub sync: this commit (docs + generator).

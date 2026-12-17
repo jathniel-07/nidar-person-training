@@ -262,20 +262,76 @@ doc.add_paragraph(
     "GitHub scope approval for account cleanup. The full evidence trail lives in docs/ERROR_LOG.md; "
     "setup and architecture in docs/PIPELINE_AND_SETUP.md.")
 
-doc.add_heading("6. Glossary", level=1)
-gloss = [
-    ("Collective", "A synchronized operation across ranks (all-reduce, broadcast, gather). Order must match exactly."),
-    ("SeqNum", "Per-group sequence number of a collective; divergence shows up as an offset between ranks."),
-    ("Watchdog", "NCCL's timer that kills a process group whose collectives stop completing."),
-    ("TOCTOU race", "Time-of-check/time-of-use: exists() then unlink() races a peer doing the same."),
-    ("Forkserver / spawn", "multiprocessing start methods; forkserver reuses a server process, spawn execs fresh interpreters."),
-    ("Swap thrash", "When RAM pressure forces paging to disk, progress collapses to seconds-per-step stalls."),
-    ("EMA broadcast", "validate() syncs EMA (averaged) model buffers from rank 0 before measuring — ~290 small broadcasts."),
+doc.add_heading("6. Glossary — every term used in these documents, in plain language", level=1)
+doc.add_paragraph(
+    "Grouped for lookup while reading. 'Plainly' = the one-sentence version; "
+    "'In this project' = what it concretely refers to here.")
+gloss_groups = [
+    ("Distributed training", [
+        ("DDP (DistributedDataParallel)", "Plainly: the same model training simultaneously on several GPUs/processes, kept in sync. In this project: two processes (ranks) on two PCs, each holding a full copy of the model."),
+        ("Rank", "Plainly: a process's ID number inside the group. Here rank 0 = worker1, rank 1 = worker2. Logs prefix lines with [rank0]/[rank1] so you can tell who said what."),
+        ("World size", "Plainly: how many ranks exist in total. Here: 2."),
+        ("Rendezvous / TCPStore", "Plainly: the meeting point where ranks introduce themselves before training. Rank 0 opens a small key-value server (TCPStore on :29500); rank 1 connects to it. If rank 1 starts first or rank 0 died, you get 'connection refused'."),
+        ("Process group", "Plainly: the club membership for collectives. Created once by init_process_group; PyTorch forbids creating it twice in one process (ERR-06) — our launcher reuses the existing group."),
+        ("Collective operations", "Plainly: operations that involve every rank at once, executed in strict order on all of them: all-reduce (sum and share), broadcast (one rank sends, all receive), gather (all send, one collects), reduce (like gather but combined), barrier (everyone waits)."),
+        ("All-reduce", "Plainly: every rank contributes a tensor (usually gradients, ~9.6 MB here); everyone receives the average. This is the heartbeat of DDP — it happens at every optimizer step and is the most common collective in the logs."),
+        ("SeqNum (sequence number)", "Plainly: NCCL numbers every collective per process group: 1st, 2nd, 3rd… Both ranks must perform the identical sequence. If rank A's #3965 is an all-reduce and rank B's #3965 is a broadcast, they can never match — the signature we saw in every ERR-10 crash. Comparing 'last enqueued' vs 'last completed' work per rank tells you exactly where sequences diverged."),
+        ("Watchdog timeout", "Plainly: a timer per collective (600s in diagnostics, 3600s in production config, 10800s stock). Expiry triggers a FlightRecorder dump and process teardown. A hung peer looks identical to a crashed peer — both manifest as timeouts."),
+        ("FlightRecorder", "Plainly: NCCL's black-box flight recorder (TORCH_NCCL_TRACE_BUFFER_SIZE). It remembers recent collectives with their Python call stacks and prints them on timeout — how we proved which code path issued the mismatched broadcast."),
+        ("Gradient accumulation / accumulate", "Plainly: seeing several micro-batches before stepping the optimizer (batch 16 with nbs=64 → accumulate 4). Warmup ramps this number from 1 to its target over the first epochs — the ramp arithmetic was a prime ERR-10 suspect, exonerated by experiment."),
+        ("No-sync patch", "Plainly: our optimization — only synchronize gradients on the micro-batch that actually steps the optimizer, instead of every micro-batch. Mathematically identical result, ~accumulate× less network traffic; crucial on 1 GbE."),
+        ("Barrier", "Plainly: everyone waits until all ranks arrive. Cheap sanity sync; also itself a collective, so it cannot fix already-diverged sequences."),
+    ]),
+    ("Models, loss and knowledge distillation", [
+        ("Teacher / student", "Teacher = large accurate model (YOLO11x, 57M params) trained first. Student = tiny deployable model (custom YOLO11n-P2, ~3M) trained second, guided by the teacher."),
+        ("Pseudo-label", "A label produced by a model's prediction rather than a human. Here: teacher boxes added to training images where they don't duplicate ground truth."),
+        ("Distill dataset", "The training set after pseudo-labelling: ground-truth boxes always kept, teacher boxes added with two-zone confidence rules."),
+        ("KD (knowledge distillation)", "Training the student to match the teacher's outputs/features, not just the final answers. Three losses here: CWD, logit, DFL (next entries)."),
+        ("CWD (channel-wise distillation)", "An extra loss aligning student and teacher feature maps channel-by-channel (KL divergence per channel, foreground-weighted), via small 1×1 projector modules ('aligner') added to the optimizer after DDP wrapping."),
+        ("Logit distillation (BCKD)", "Matching the student's classification heatmaps to the teacher's with binary cross-entropy, weighted by teacher foreground confidence."),
+        ("DFL distillation", "Matching bounding-box distribution predictions: both models output a probability distribution per box edge; KL divergence between student and (stride-rescaled) teacher distributions."),
+        ("KL divergence / BCE", "KL: how much one probability distribution differs from another. BCE (binary cross-entropy): the standard classification mismatch measure. Both are pure tensor math — they allocate memory, hence the OOM site."),
+        ("Feature stride / effective stride", "Stride = downsampling factor (an output cell covers stride×stride input pixels). Teacher sees images upscaled ×1.25, so its effective stride = stride/1.25 — KD pairs student/teacher feature scales by matching effective strides."),
+        ("Hooks", "Callbacks registered on neural-network layers that snapshot activations during forward passes — how KD captures intermediate features without modifying the model code."),
+        ("EMA (exponential moving average)", "A shadow copy of weights updated slowly (decay ~0.999). Usually evaluated for metrics. Before validation, validate() broadcasts EMA buffers rank0→all: ~290 small collectives (the ERR-10 mismatch point)."),
+        ("mAP50 / mAP50-95", "Mean average precision: area under precision-recall curve. '@50' = IoU≥0.50 only; '@50-95' averages IoU thresholds 0.50…0.95 (stricter localization). Our teacher: 0.638 / 0.327 (val)."),
+        ("Precision / recall", "Precision: of everything flagged, how much was real. Recall: of everything real, how much was flagged. We run precision-heavy (0.75 vs 0.58) — the model rarely cries wolf but misses ~42% of persons, mostly tiny aerial ones."),
+        ("IoU / NMS", "IoU (intersection-over-union): box overlap quality 0..1. NMS (non-max suppression): post-processing that deletes duplicate boxes."),
+        ("Rect training / letterboxing", "Rect: batches grouped by aspect ratio, rectangular tensors (576×1024) instead of padded squares. Faster + less wasted compute; means input shapes vary batch-to-batch."),
+        ("Mosaic", "Training augmentation compositing 4 images into one tile; disabled in the final close_mosaic epochs so the model sees clean single images before deployment."),
+        ("SAHI slicing", "Tiling large images into zoomed crops for training, so a 12px person becomes a learnable 24px+ object in a crop."),
+    ]),
+    ("Data loading & OS processes", [
+        ("Dataloader worker", "A helper process that reads/decodes/augments images in parallel so the GPU never waits. If a worker stalls or dies, the main process blocks silently on the next batch — no traceback."),
+        ("Forkserver vs spawn", "Two ways to start workers. Forkserver: a server process forks workers (fast, but carries parent state incl. CUDA context — spawn handshakes were implicated in hangs). Spawn: fresh interpreter per worker (slower start, cleaner isolation). We forced spawn."),
+        ("Persistent workers", "Workers stay alive across epochs instead of being respawned each epoch. Removes per-epoch spawn cost — but first-use spawn still happens at first iteration."),
+        ("Prefetch", "Workers prepare upcoming batches ahead of time into a queue (factor 4 for train). Smooths jitter; also holds decoded tensors in RAM."),
+        ("Sampler / shard", "DistributedSampler deals interleaved indices to ranks (rank0: even, rank1: odd, shuffled per epoch); lengths must match or iteration counts diverge."),
+        ("VRAM OOM vs RAM OOM", "VRAM OOM (CUDA): PyTorch allocation fails → Python exception, blame the allocating line. RAM OOM (kernel): Linux SIGKILLs a process → no traceback, evidence only in dmesg/journal. Confusing the two wasted early diagnosis rounds."),
+        ("Swap / thrash", "When RAM fills, Linux pages cold memory to a swap file. If the working set keeps touching swapped pages ('thrash'), steps take 100× longer — the ~20s stall signature."),
+        ("Page cache", "Kernel-kept copies of recently read file data in spare RAM. First read of cold files is slow; the cache makes repeats fast — until memory pressure evicts it."),
+        ("Semaphore leak", "Multiprocessing synchronization objects in /dev/shm; killed workers can leak them (resource_tracker normally cleans up). Checked and found clean (0 leaked) — ruled out here."),
+        ("Forkserver handshake (answer_challenge)", "The auth exchange when a worker connects to the forkserver. Faulthandler once caught a main thread blocked exactly here during a val-loader spawn — slow, but it recovered in that instance."),
+    ]),
+    ("Systems, network & operations", [
+        ("sshfs / same-path mount", "A filesystem over SSH. Both workers mount the master's project at the identical absolute path so code paths match on every node. bind-mounting over it is kernel-refused (ERR-14) — hence per-rank local copies instead."),
+        ("NVML", "NVIDIA Management Library behind nvidia-smi. Userspace/kernel-version mismatch (after an apt upgrade without reboot) breaks nvidia-smi and torch's peer-access probe while training still works (ERR-04)."),
+        ("cuDNN benchmark mode", "PyTorch asks cuDNN to empirically time algorithms per input shape. With rect training's many shapes, a pathological autotune search was a prime stall suspect (disabled in current config; exoneration pending final verdict)."),
+        ("TF32 / channels_last", "Tensor-core fast paths: reduced-precision matmul (TF32) and NHWC memory layout for convolutions. Speed defaults on modern NVIDIA GPUs; kept on."),
+        ("NIC offloads (GRO/EEE/MTU)", "Gro/GSO/TSO offloads can corrupt/mis-segment traffic on some Realtek drivers; EEE (energy-efficient Ethernet) adds wake latency; MTU mismatch fragments. All normalized on both workers during ERR-10 diagnosis (CRC errors were present, then clean)."),
+        ("TOCTOU race", "Time-of-check to time-of-use: check exists() passes on both ranks, then both unlink() — the second raises FileNotFoundError. Fixed with missing_ok=True (permanent patch)."),
+        ("Faulthandler / SIGUSR1", "Python's crash-dump facility: signal USR1 → all thread stacks printed (to a file handle we set per-rank, avoiding shared-log interleave garbling)."),
+        ("Tee buffering", "Piping output through `tee` block-buffers it: per-rank logs lag reality and can lose buffered tracebacks on SIGKILL — which is how three KD OOMs hid in worker2's own log while the shared log looked clean."),
+        ("Guardian / allowlist", "Our 24×7 monitor: deterministic probes → local LLM diagnosis → only predefined safe actions (restart rank, remount, restart agents) under cooldowns and hourly caps. Heartbeat verdicts never execute without a concurrent anomaly."),
+        ("OOM guard (KD)", "try/except around the KD loss computation: on CUDA OOM, free memory and disable KD for the rest of the run instead of killing the rank. The single most important fix of the project."),
+    ]),
 ]
-for bold, rest in gloss:
-    p = doc.add_paragraph(style="List Bullet")
-    r = p.add_run(bold + " — "); r.bold = True
-    p.add_run(rest)
+for group, terms in gloss_groups:
+    doc.add_heading(group, level=2)
+    for bold, rest in terms:
+        p = doc.add_paragraph(style="List Bullet")
+        r = p.add_run(bold + " — "); r.bold = True
+        p.add_run(rest)
 
 doc.add_heading("7. ERR-10 continued: the full attempt chronology", level=1)
 doc.add_paragraph(
@@ -352,6 +408,7 @@ doc.add_paragraph(
 
 _out = "/home/jathnielj/Documents/NIDAR/Model Training/docs/DEBUG_EXPLAINED.docx"
 doc.save(_out)
+print("saved", _out)
 _local = os.path.expanduser("~/Documents/DEBUG_EXPLAINED.docx")
 try:
     import shutil as _sh
@@ -359,4 +416,3 @@ try:
     print("mirrored ->", _local)
 except Exception as _e:
     print("local mirror skipped:", _e)
-print("saved docs/DEBUG_EXPLAINED.docx")
