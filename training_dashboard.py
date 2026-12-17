@@ -42,9 +42,8 @@ HTML = r"""<!doctype html>
     body {
       margin:0; min-height:100vh; font-family:var(--font); color:var(--text);
       background:
-        radial-gradient(1100px 620px at 8% -12%, rgba(56,189,248,.14), transparent 62%),
-        radial-gradient(1000px 560px at 94% -4%, rgba(167,139,250,.13), transparent 58%),
-        radial-gradient(900px 700px at 55% 118%, rgba(52,211,153,.08), transparent 62%),
+        radial-gradient(1100px 620px at 8% -12%, rgba(56,189,248,.07), transparent 62%),
+        radial-gradient(1000px 560px at 94% -4%, rgba(167,139,250,.06), transparent 58%),
         var(--bg);
       -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
     }
@@ -214,6 +213,15 @@ HTML = r"""<!doctype html>
     .val-meta .meta-chip { font-size:11px; padding:5px 9px; }
     .val-meta .meta-chip.metric { border-color:rgba(244,114,182,.2); color:#fbcfe8; }
     .val-meta .meta-chip.metric b { color:#fce7f3; }
+    .card { background:rgba(11,18,32,.88); border-radius:16px; }
+    .card-head { margin-bottom:12px; }
+    .card-title { font-size:12.5px; letter-spacing:.06em; text-transform:uppercase; }
+    .two > .card { margin-top:0; }
+    th, td { padding:8px 12px; }
+    .kpi { padding:13px 15px; }
+    .kpi-icon { width:34px; height:34px; }
+    .kpi .value { font-size:22px; }
+    .progress-title { font-size:19px; }
     .pipe-steps { display:flex; flex-wrap:wrap; gap:7px; align-items:center; }
     .pipe-step {
       display:inline-flex; align-items:center; gap:7px; padding:7px 12px; border-radius:999px;
@@ -404,13 +412,14 @@ HTML = r"""<!doctype html>
       </div>
     </section>
 
-    <section class="card" style="margin-top:16px;" aria-label="Pipeline stages">
+    <div class="two" style="margin-top:16px;">
+      <section class="card" aria-label="Pipeline stages">
       <div class="card-head"><div class="card-title"><span class="dot"></span> Pipeline</div><span class="muted" id="pipeUpdated">-</span></div>
       <div class="pipe-steps" id="pipeSteps"></div>
       <div class="pipe-detail" id="pipeDetail">Waiting for pipeline data…</div>
     </section>
 
-    <section class="card" style="margin-top:16px;" aria-label="Live activity">
+      <section class="card" aria-label="Live activity">
       <div class="card-head"><div class="card-title"><span class="dot"></span> Live Activity</div><span class="muted" id="activityUpdated">-</span></div>
       <div class="progress-head" style="margin-bottom:8px;">
         <div>
@@ -423,7 +432,8 @@ HTML = r"""<!doctype html>
         <div class="progress-fill indeterminate" id="activityFill"></div>
       </div>
       <div class="pipe-detail" id="activityFeed" style="margin-top:12px;"></div>
-    </section>
+      </section>
+    </div>
 
     <section class="card" style="margin-top:16px;" aria-label="Master validation and overfit guard">
       <div class="card-head"><div class="card-title"><span class="dot"></span> Master Validation &amp; Overfit Guard</div><span class="badge" id="guardVerdict">tracking</span></div>
