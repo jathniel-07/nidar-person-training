@@ -22,6 +22,92 @@ if os.environ.get("DISABLE_KD"):
     at.ENABLE_ONLINE_KD = False
     print("[worker] ONLINE KD DISABLED (epoch-end desync bisect)")
 
+# Persistent dataloader workers (ERR-10): with persistent_workers=False the val
+# loader workers are forkserver-spawned at the END of epoch 1 (first validate()),
+# and that spawn intermittently stalls one rank for 10+ minutes while its peer
+# waits in a collective -> watchdog teardown. Persistent workers spawn once at
+# setup and are reused every epoch, eliminating the epoch-end spawn entirely.
+try:
+    import ultralytics.data.build as _udb
+
+    _OrigIDL = _udb.InfiniteDataLoader
+
+    class _PersistentIDL(_OrigIDL):
+        def __init__(self, *a, **k):
+            if k.get("num_workers", 0) and "persistent_workers" not in k:
+                k["persistent_workers"] = True
+            super().__init__(*a, **k)
+
+    _udb.InfiniteDataLoader = _PersistentIDL
+    print("[worker] InfiniteDataLoader patched: persistent_workers=True")
+except Exception as _e:
+    print(f"[worker] persistent-workers patch failed: {_e}")
+
+# Validation loader runs IN-PROCESS (workers=0) during training (ERR-10):
+# the lagging rank stalls 10+ min in forkserver spawn of val workers at the
+# epoch->val transition (first val iteration), under RAM pressure with train
+# workers resident. workers=0 eliminates that spawn entirely; val is slower
+# per epoch (~1-2 min) but never desyncs. Train loader keeps persistent workers.
+try:
+    import ultralytics.data.build as _udb2
+
+    _orig_bd = _udb2.build_dataloader
+
+    def _bd_no_val_workers(*a, **k):
+        import inspect
+
+        sig = inspect.signature(_orig_bd)
+        bound = sig.bind_partial(*a, **k)
+        if not bound.arguments.get("shuffle", True):
+            bound.arguments["workers"] = 0
+        return _orig_bd(*bound.args, **bound.kwargs)
+
+    _udb2.build_dataloader = _bd_no_val_workers
+    try:
+        import ultralytics.models.yolo.detect.train as _dt
+
+        _dt.build_dataloader = _bd_no_val_workers
+    except Exception:
+        pass
+    try:
+        import ultralytics.engine.validator as _ev
+
+        if hasattr(_ev, "build_dataloader"):
+            _ev.build_dataloader = _bd_no_val_workers
+    except Exception:
+        pass
+    print("[worker] build_dataloader patched: validation workers=0 (in-process val)")
+except Exception as _e:
+    print(f"[worker] val-workers patch failed: {_e}")
+
+# Disable per-epoch validation during STUDENT training (ERR-10 workaround):
+# every attempt dies at the epoch->val transition. With val off, epochs run
+# back-to-back; best/last checkpoints still save, and val mAP is measured
+# offline (evaluate_all/quick_val_map paths, which are proven). Re-enable
+# once the epoch-end desync root cause is confirmed.
+try:
+    _orig_bta = at.base_train_args
+
+    def _bta_no_val(*a, **k):
+        d = _orig_bta(*a, **k)
+        if k.get("is_student"):
+            d["val"] = False
+        return d
+
+    at.base_train_args = _bta_no_val
+    print("[worker] student val disabled per-epoch (ERR-10 workaround; offline eval instead)")
+except Exception as _e:
+    print(f"[worker] val-off patch failed: {_e}")
+
+# faulthandler: send SIGUSR1 to a hung rank to dump all thread stacks to the log.
+try:
+    import faulthandler
+    import signal
+
+    faulthandler.register(signal.SIGUSR1)
+except Exception:
+    pass
+
 # --- Local distill copy (both ranks): train from NVMe, not sshfs -------------------
 # The distill set (~6 GB) is rsync'd once to ~/nidar_local/distill on each worker.
 # Reading JPEGs over sshfs (~35 MB/s + latency spikes) starves the dataloaders and
