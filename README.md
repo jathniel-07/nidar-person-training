@@ -231,6 +231,21 @@ units, install with `sudo systemctl enable`, done.
 
 ---
 
+
+## Local-AI guardian (24×7 autonomous monitor)
+
+`guardian/local_ai_guardian.py` runs on the dataset host under a systemd user
+service and watches the training around the clock: dashboard progress, log/batch
+freshness, per-worker GPU/RAM/swap/process/mount health (SSH probes), and kernel
+OOM counters. Rule-based detection escalates anomalies to a **local Ollama model**
+(default `qwen2.5:3b`, fully offline; a larger coder model can be configured) which
+diagnoses the issue and may trigger only allowlisted fixes — restart a dead rank,
+remount sshfs, restart GPU agents/dashboard — under cooldown + hourly circuit
+breakers, with a deterministic rule fallback when the model is unreachable.
+Every verdict and action is audit-logged (`guardian/guardian.log`, `alerts.log`).
+It notably does **not** fire GPU-idle/batch-stall interventions during merge/eval
+phases or in the post-restart grace window, where 0% GPU is normal.
+
 ## Configuration reference
 
 | Variable | Meaning | Reference value |
