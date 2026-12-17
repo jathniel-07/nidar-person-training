@@ -198,21 +198,10 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
   >600 s somewhere in the epoch tail / validation entry, alternating sides by
   attempt (load-dependent), which is why the *first* mismatched collective
   (EMA broadcast vs grad allreduce) appeared at 3965 with the patch on.
-- **Bisect 3 (persistent dataloader workers):** identical crash at the gather.
-  Per-epoch respawn exonerated as the sole cause.
-- **Bisect 4 (validation loader `workers=0`, in-process val):** identical crash
-  at the gather. Val-worker spawn fully exonerated.
-- **Faulthandler captures (SIGUSR1 at epoch end):** both ranks dumping into the
-  shared log garbles interleaved stacks; the readable captures show (a) a normal
-  but slow forkserver spawn handshake (`answer_challenge → recv_bytes`) during
-  teacher eval that recovers, and (b) the fast rank progressing through
-  validation NMS. The lagging rank's epoch-end stack was not cleanly captured
-  (signals fired early / interleave corruption) — capture tooling lesson:
-  dump per-rank logs, and trigger on the final-batch line only.
-- **Bisect 3 result (persistent dataloader workers):** identical crash at the
+- **Bisect 3 (persistent dataloader workers):** identical crash at the
   validator gather (SeqNum 4255, rank1 lagging at #3967). Per-epoch worker
   respawn exonerated as the sole cause.
-- **Bisect 4 result (validation loader `workers=0`):** identical crash.
+- **Bisect 4 (validation loader `workers=0`, in-process val):** identical crash.
   Val-worker spawn fully exonerated — even with no spawn at all, the lagging
   rank stalls >600 s before reaching validation while its peer waits in
   `gather_object`.
@@ -239,6 +228,16 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
   log goes stale >150 s mid-training) to capture the lagging rank's stack if
   any hang remains. Success criterion: epoch-2 lines appear. Permanent fix
   still targets the transition itself once the stack is captured cleanly.
+- **Optimiser note (17 Dec):** the val-off + no_sync-off attempt measured only
+  ~14.6 img/s sustained in a stall window (~36 img/s epoch average, 63 img/s
+  best bursts at batch 16). The current running config therefore restores the
+  no_sync patch (its collective counts were proven lockstep through the train
+  loop; the patch-off crash merely moved to the gather), raises the student
+  global batch to 32 (16/rank), KD teacher chunk to 8, and raises the NCCL
+  watchdog timeout to 3600 s (`NCCL_TIMEOUT_S`) so slow-but-alive ranks are
+  not killed at the old diagnostic 600 s. Guard-env semantics note:
+  `CLUSTER_DISABLE_NO_SYNC_PATCH=0/false/no` must read as *enabled* — a plain
+  truthiness check on `"0"` silently kept the patch off during one attempt.
 - **Guardian note:** the guardian was paused during diagnosis; its overnight
   restart loop (41 executions, breaker-bounded) is fully logged in
   `guardian/guardian.log`. It resumes once a config passes epoch 1.

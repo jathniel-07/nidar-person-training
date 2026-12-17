@@ -268,8 +268,10 @@ epoch-end collective desync — including the diagnostic playbook used to crack 
 | `TEACHER_BATCH_OVERRIDE` | Teacher global batch | `4` (=2/rank) |
 | `TEACHER_IMGSZ_OVERRIDE` | Teacher train size | `1280` |
 | `DATASET_CACHE` | `ram` / `disk` / `off` (stream) | `off` on workers |
-| `STUDENT_BATCH_OVERRIDE` | Student global batch (DDP splits per rank) | `16` (=8/rank) |
-| `KD_TEACHER_CHUNK_OVERRIDE` | Teacher micro-batch for online KD | `4` |
+| `STUDENT_BATCH_OVERRIDE` | Student global batch (DDP splits per rank) | `32` (=16/rank) |
+| `KD_TEACHER_CHUNK_OVERRIDE` | Teacher micro-batch for online KD | `8` |
+| `NCCL_TIMEOUT_S` | Process-group watchdog timeout (s) | `3600` diag / `10800` default |
+| `CLUSTER_DISABLE_NO_SYNC_PATCH` | Set `1` to skip the DDP no_sync patch | `0` (patch on) |
 | `DEPLOY_PROFILE` | Student deployment resolution | `max_range` (576×1024) |
 | `ROBOFLOW_API_KEY` | Roboflow dataset download | from roboflow.com |
 | `CLUSTER_NODES` | Dashboard cluster panel | `ip:role,ip:role,...` |
