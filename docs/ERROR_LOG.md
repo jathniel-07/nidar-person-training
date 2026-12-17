@@ -1,7 +1,7 @@
 # NIDAR Training — Error & Incident Log
 
-**Cluster:** 2-node DDP — worker1 `10.42.0.3` (RTX 4070 12 GB) + worker2 `10.42.1.156`
-(RTX 4070 12 GB), dataset/GUI host `10.42.0.1` (RTX 5050) serving the project over sshfs.
+**Cluster:** 2-node DDP — worker1 `192.168.1.11` (RTX 4070 12 GB) + worker2 `192.168.2.12`
+(RTX 4070 12 GB), dataset/GUI host `192.168.1.10` (RTX 5050) serving the project over sshfs.
 **Software:** Python 3.14.4 · PyTorch 2.14.0+cu130 · Ultralytics 8.4.183 ·
 NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
 **Period covered:** 15–17 Dec 2026 (teacher epochs 38–66, first student attempts).
@@ -190,15 +190,55 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
 - **Bisect 1 result (17 Dec, KD OFF):** crashes identically — same SeqNum 3965,
   same stack (`validate()` EMA broadcast `trainer.py:942`, rank1 ahead; rank0
   stuck after #3967 for the full 600 s timeout). **KD exonerated.**
-- **Bisect 2 (running):** no_sync patch removed from the workers' venvs
-  (`trainer.py` restored from `.bak-cluster`; `CLUSTER_DISABLE_NO_SYNC_PATCH=1`
-  guard added in `cluster_launch.py`), KD back ON. Rationale: with the patch,
-  collective counts depend on the warmup `accumulate` ramp arithmetic
-  (student: `warmup_epochs=5`; teacher used 0.5 and never crashed) — the only
-  remaining per-iteration count-varying mechanism. Sync-every-micro-batch is
-  lockstep by construction. If bisect 2 passes epoch 1, the permanent fix is
-  either dropping the patch for the student stage or aligning warmup
-  (constant accumulate) and re-enabling it.
+- **Bisect 2 result (17 Dec, no_sync patch OFF, KD ON):** got *further* — both
+  ranks passed the EMA broadcasts (SeqNum 3965 → 4255, ≈290 buffers) and diverged
+  inside validator `gather_object` (`val.py:315`), with the **other** rank lagging
+  this time (rank1 stuck at #3967, rank0 waiting at gather #4255). Train-loop
+  collective counts therefore match with the patch off; the lagging rank stalls
+  >600 s somewhere in the epoch tail / validation entry, alternating sides by
+  attempt (load-dependent), which is why the *first* mismatched collective
+  (EMA broadcast vs grad allreduce) appeared at 3965 with the patch on.
+- **Bisect 3 (persistent dataloader workers):** identical crash at the gather.
+  Per-epoch respawn exonerated as the sole cause.
+- **Bisect 4 (validation loader `workers=0`, in-process val):** identical crash
+  at the gather. Val-worker spawn fully exonerated.
+- **Faulthandler captures (SIGUSR1 at epoch end):** both ranks dumping into the
+  shared log garbles interleaved stacks; the readable captures show (a) a normal
+  but slow forkserver spawn handshake (`answer_challenge → recv_bytes`) during
+  teacher eval that recovers, and (b) the fast rank progressing through
+  validation NMS. The lagging rank's epoch-end stack was not cleanly captured
+  (signals fired early / interleave corruption) — capture tooling lesson:
+  dump per-rank logs, and trigger on the final-batch line only.
+- **Bisect 3 result (persistent dataloader workers):** identical crash at the
+  validator gather (SeqNum 4255, rank1 lagging at #3967). Per-epoch worker
+  respawn exonerated as the sole cause.
+- **Bisect 4 result (validation loader `workers=0`):** identical crash.
+  Val-worker spawn fully exonerated — even with no spawn at all, the lagging
+  rank stalls >600 s before reaching validation while its peer waits in
+  `gather_object`.
+- **Faulthandler captures:** SIGUSR1 dumps captured the *fast* rank progressing
+  normally through validation (NMS postprocess), and one slow-but-recovering
+  forkserver spawn handshake during teacher eval (`answer_challenge →
+  recv_bytes`, validator `_get_iterator`). Shared-log interleaving of two
+  simultaneous dumps garbled the lagging rank's epoch-end stack (capture
+  lessons: trigger only on the final-batch line; read per-rank logs). The
+  lagging rank's silence is *inside* the train-loop tail — no collectives
+  enqueued for 600 s — consistent with a dataloader `next()` block
+  (starved/dead worker under RAM pressure) or iterator teardown at the
+  epoch boundary.
+- **Current workaround (running):** per-epoch validation **disabled for the
+  student stage** (`worker_launch.py` wraps `base_train_args` → `val=False`
+  when `is_student`), so epochs run back-to-back with no epoch→val transition.
+  Checkpoints still save every epoch; validation + overfit guarding moved to
+  the **master node**: `guardian/master_validator.py` snapshots each epoch
+  checkpoint and evaluates it on the master laptop's idle GPU (full
+  P/R/mAP50/mAP50-95 on the val split), tracks the best epoch, and applies the
+  guard (train falling + val mAP falling, window 4, from epoch 30) as alerts.
+  Results surface in the dashboard's "Master Validation & Overfit Guard" panel.
+  Faulthandler remains armed with a stall-triggered watcher (SIGUSR1 when the
+  log goes stale >150 s mid-training) to capture the lagging rank's stack if
+  any hang remains. Success criterion: epoch-2 lines appear. Permanent fix
+  still targets the transition itself once the stack is captured cleanly.
 - **Guardian note:** the guardian was paused during diagnosis; its overnight
   restart loop (41 executions, breaker-bounded) is fully logged in
   `guardian/guardian.log`. It resumes once a config passes epoch 1.

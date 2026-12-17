@@ -246,6 +246,12 @@ Every verdict and action is audit-logged (`guardian/guardian.log`, `alerts.log`)
 It notably does **not** fire GPU-idle/batch-stall interventions during merge/eval
 phases or in the post-restart grace window, where 0% GPU is normal.
 
+While per-epoch validation is disabled during training (ERR-10 workaround), the
+master node also runs `guardian/master_validator.py`: it snapshots each epoch
+checkpoint, evaluates it on the host GPU (P/R/mAP50/mAP50-95), tracks the best
+epoch, and applies the overfit guard — all surfaced in the dashboard's
+"Master Validation & Overfit Guard" panel.
+
 ## Error & incident log
 
 [`docs/ERROR_LOG.md`](docs/ERROR_LOG.md) documents every failure hit while bringing

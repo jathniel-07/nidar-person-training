@@ -403,6 +403,17 @@ HTML = r"""<!doctype html>
       <div class="pipe-detail" id="pipeDetail">Waiting for pipeline data…</div>
     </section>
 
+    <section class="card" style="margin-top:16px;" aria-label="Master validation and overfit guard">
+      <div class="card-head"><div class="card-title"><span class="dot"></span> Master Validation &amp; Overfit Guard</div><span class="badge" id="guardVerdict">tracking</span></div>
+      <div class="pipe-line" id="guardBest">Best epoch: -</div>
+      <div class="chart-head" style="margin-top:10px;"><div class="chart-title">Master-evaluated mAP per epoch</div><div class="chart-sub">student snapshots evaluated on the master GPU (val split)</div></div>
+      <canvas id="masterChart" width="900" height="240"></canvas>
+      <div class="table-wrap" style="max-height:220px;margin-top:10px;">
+        <table id="guardTable"><thead><tr><th>Epoch</th><th>Precision</th><th>Recall</th><th>mAP50</th><th>mAP50-95</th></tr></thead><tbody></tbody></table>
+      </div>
+      <div class="pipe-detail" id="guardAlerts"></div>
+    </section>
+
     <section class="grid" aria-label="Key metrics">
       <article class="card kpi">
         <div class="kpi-icon cyan" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg></div>
@@ -781,6 +792,50 @@ function renderPipeline(pl){
   detail.innerHTML=lines.filter(Boolean).join('') || 'Stages appear here as the pipeline advances.';
 }
 
+function renderMasterGuard(g){
+  const badge=document.getElementById('guardVerdict');
+  if(!badge) return;
+  const bestEl=document.getElementById('guardBest');
+  const tbody=document.querySelector('#guardTable tbody');
+  const alertsEl=document.getElementById('guardAlerts');
+  if(!g){
+    badge.textContent='no data yet';
+    bestEl.textContent='Master validator has not evaluated a snapshot yet.';
+    if(tbody) tbody.innerHTML='';
+    if(alertsEl) alertsEl.innerHTML='';
+    drawChart('masterChart', [], []);
+    return;
+  }
+  const verdict=g.verdict||'tracking';
+  badge.textContent=verdict.replace(/_/g,' ');
+  badge.style.color = verdict.includes('STOP') ? '#fda4af' : verdict.includes('WARNING') ? '#fcd34d' : '';
+  badge.style.borderColor = verdict.includes('STOP') ? 'rgba(251,113,133,.5)' : verdict.includes('WARNING') ? 'rgba(251,191,36,.5)' : '';
+  const b=g.best;
+  bestEl.innerHTML = b && b.epoch!=null ? `Best epoch: <b>${b.epoch}</b> (mAP50-95 <b>${Number(b.map5095).toFixed(4)}</b>) — snapshot preserved in runs_person/yolo11n_person_student_max_range/snapshots/` : 'Best epoch: - (no snapshot evaluated yet)';
+  const rows=g.evaluated||[];
+  const epochs=rows.map(r=>String(r.epoch));
+  drawChart('masterChart',
+    [{name:'mAP50',values:rows.map(r=>r.map50)},{name:'mAP50-95',values:rows.map(r=>r.map5095)}],
+    epochs);
+  if(tbody){
+    tbody.innerHTML='';
+    rows.slice().reverse().forEach(r=>{
+      const tr=document.createElement('tr');
+      tr.innerHTML=`<td>${r.epoch}</td><td>${Number(r.precision).toFixed(3)}</td><td>${Number(r.recall).toFixed(3)}</td><td>${Number(r.map50).toFixed(3)}</td><td>${Number(r.map5095).toFixed(3)}</td>`;
+      tbody.appendChild(tr);
+    });
+  }
+  if(alertsEl){
+    alertsEl.innerHTML='';
+    (g.alerts_tail||[]).forEach(line=>{
+      const div=document.createElement('div');
+      div.className='pipe-line';
+      div.textContent=line;
+      alertsEl.appendChild(div);
+    });
+  }
+}
+
 function renderMetrics(data){
   const runs = data.runs || [];
   const sel = document.getElementById('runSelect');
@@ -805,6 +860,7 @@ function renderMetrics(data){
   const r = rows.map(r=>pick(r,['metrics/recall(B)','metrics/recall']));
   renderProgress(data.progress, run, rows);
   renderPipeline(data.pipeline);
+  renderMasterGuard(data.master_guard);
   document.getElementById('epoch').textContent = last.epoch !== undefined ? (Number(last.epoch)+1) : ((data.progress && data.progress.epoch) || '-');
   document.getElementById('epochSub').textContent = rows.length ? `${rows.length} logged epoch(s)` : 'No epochs logged yet';
   if(data.progress && data.progress.total_epochs){
@@ -1170,6 +1226,35 @@ def pipeline_status(log_text=None):
     }
 
 
+def master_guard_status():
+    """Master-node validation + overfit-guard status (guardian/master_eval.log + state)."""
+    out = {"evaluated": [], "best": None, "verdict": "tracking", "alerts_tail": []}
+    gdir = ROOT / "guardian"
+    try:
+        st = json.loads((gdir / "master_guard_state.json").read_text())
+        out["best"] = st.get("best")
+    except Exception:
+        pass
+    try:
+        lines = (gdir / "master_eval.log").read_text(errors="replace").splitlines()[-600:]
+    except OSError:
+        lines = []
+    for line in lines:
+        m = re.search(r"EVAL epoch (\d+): P=([0-9.]+) R=([0-9.]+) mAP50=([0-9.]+) mAP50-95=([0-9.]+)", line)
+        if m:
+            out["evaluated"].append({"epoch": int(m.group(1)), "precision": float(m.group(2)),
+                                     "recall": float(m.group(3)), "map50": float(m.group(4)),
+                                     "map5095": float(m.group(5))})
+        if "[MasterGuard]" in line and "verdict=" in line:
+            out["verdict"] = line.split("verdict=", 1)[-1].strip().split()[0]
+    out["evaluated"] = out["evaluated"][-15:]
+    try:
+        out["alerts_tail"] = (gdir / "master_guard_alerts.log").read_text(errors="replace").splitlines()[-5:]
+    except OSError:
+        pass
+    return out
+
+
 def parse_training_progress(log_text, total_epochs_hint=None, completed_epochs=0):
     """Live overall + per-epoch progress parsed from the Ultralytics log tail."""
     clean = _strip_ansi(log_text)
@@ -1452,7 +1537,6 @@ def query_gpus_remote(ip):
 
 def cluster_status():
     # CLUSTER_NODES format: "ip[:role]" comma-separated. First is treated as master by default.
-    # Example LAN IPs below - set CLUSTER_NODES for your topology.
     raw = os.environ.get("CLUSTER_NODES", "192.168.1.10:master,192.168.1.11:worker1")
     nodes = []
     local_ips = {"127.0.0.1", "localhost"}
@@ -1530,6 +1614,7 @@ class Handler(BaseHTTPRequestHandler):
                     rows = []
                 payload["selected"] = {"path": selected["path"], "label": selected["label"], "csv": str(csv_path), "run_dir": selected.get("run_dir"), "total_epochs": selected.get("total_epochs"), "rows": rows}
             payload["progress"] = get_training_progress(selected, rows)
+            payload["master_guard"] = master_guard_status()
             payload["pipeline"] = pipeline_status()
             body = json.dumps(payload).encode("utf-8")
             self.send_response(200)
