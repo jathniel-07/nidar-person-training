@@ -289,6 +289,7 @@ epoch, and applies the overfit guard — all surfaced in the dashboard's
 
 ## Error & incident log
 
+- **[Debugging explained](docs/DEBUG_EXPLAINED.docx)** — the full story as a readable document: every bug, how it was hunted, and what the evidence proved.
 [`docs/ERROR_LOG.md`](docs/ERROR_LOG.md) documents every failure hit while bringing
 this pipeline up — symptoms, evidence, root causes, fixes, and the one still-open
 epoch-end collective desync — including the diagnostic playbook used to crack them.
