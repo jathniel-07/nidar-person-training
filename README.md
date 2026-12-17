@@ -99,6 +99,24 @@ Datasets and pretrained weights are **not** in this repo (see below).
 
 ## Setup
 
+### One-command setup (`setup.sh`)
+
+Every node type can be provisioned with the included installer — preflight
+checks, venv, pinned dependencies, pretrained weights, project directories,
+`.env` template, and role services (dashboard/guardian/validator units on the
+host; GPU agent + launch helpers on workers):
+
+```bash
+./setup.sh --role host     # dataset host: dashboard + guardian + validator units
+./setup.sh --role worker   # GPU worker: agent + launch helpers (+ sshfs mount if MASTER_HOST set)
+./setup.sh --role all --dry-run   # preview every step, change nothing
+./setup.sh --role worker --with-systemd   # also install boot-persistence units (edit IPs first)
+```
+
+It is idempotent (existing venv/`.env` are preserved) and prints the exact
+launch commands for your role when done. The manual steps below remain the
+reference for what it does.
+
 ### 1. Clone and create the environment (every node)
 
 ```bash
