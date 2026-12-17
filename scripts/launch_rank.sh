@@ -18,6 +18,8 @@ export DATASET_CACHE="${DATASET_CACHE:-off}"
 export STUDENT_BATCH_OVERRIDE="${STUDENT_BATCH_OVERRIDE:-16}"
 export KD_TEACHER_CHUNK_OVERRIDE="${KD_TEACHER_CHUNK_OVERRIDE:-4}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+# Set to 1 to skip the DDP no_sync patch (see docs/ERROR_LOG.md ERR-10 bisect)
+export CLUSTER_DISABLE_NO_SYNC_PATCH="${CLUSTER_DISABLE_NO_SYNC_PATCH:-0}"
 
 PYTHON_BIN="${PYTHON_BIN:-$HOME/NIDAR/bin/python}"
 exec "$PYTHON_BIN" -u worker_launch.py --yes "$@"

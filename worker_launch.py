@@ -18,6 +18,9 @@ if os.environ.get("STUDENT_BATCH_OVERRIDE"):
 if os.environ.get("KD_TEACHER_CHUNK_OVERRIDE"):
     at.KD_TEACHER_CHUNK = int(os.environ["KD_TEACHER_CHUNK_OVERRIDE"])
     print(f"[worker] KD_TEACHER_CHUNK overridden -> {at.KD_TEACHER_CHUNK}")
+if os.environ.get("DISABLE_KD"):
+    at.ENABLE_ONLINE_KD = False
+    print("[worker] ONLINE KD DISABLED (epoch-end desync bisect)")
 
 # --- Local distill copy (both ranks): train from NVMe, not sshfs -------------------
 # The distill set (~6 GB) is rsync'd once to ~/nidar_local/distill on each worker.
@@ -114,10 +117,15 @@ if int(os.environ.get("RANK", "0")) != 0:
     at.DATASET_CACHE = "off"
     print("[worker] cache mode: disk streaming (cache=False)")
 
-    # RTX 4070 node: 6 student workers (8 + validation spawn OOM-killed rank 1 at
-    # epoch-1 val on this 14 GB node - train workers stay resident during val).
+    # RTX 4070 node: 4 student workers (8 + validation spawn OOM-killed rank 1 at
+    # epoch-1 val on this 14 GB node - train workers stay resident during val;
+    # 6 still left worker2 at 604 MiB available). Rank 0 mirrors this below.
     at.TEACHER_WORKERS = 8
-    at.STUDENT_WORKERS = 6
+    at.STUDENT_WORKERS = 4
+
+if int(os.environ.get("RANK", "0")) == 0:
+    # Match rank 1's worker count: val-spawn headroom matters on both 14 GB nodes.
+    at.STUDENT_WORKERS = 4
 
 import cluster_launch
 

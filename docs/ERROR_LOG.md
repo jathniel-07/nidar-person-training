@@ -187,6 +187,21 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
   17 Dec — if epoch 1 passes, KD is implicated; if it crashes identically, the
   accumulate/no_sync pattern is. Next levers if needed: skip EMA broadcasts in
   `validate()` (monkeypatched), align accumulate across ranks explicitly.
+- **Bisect 1 result (17 Dec, KD OFF):** crashes identically — same SeqNum 3965,
+  same stack (`validate()` EMA broadcast `trainer.py:942`, rank1 ahead; rank0
+  stuck after #3967 for the full 600 s timeout). **KD exonerated.**
+- **Bisect 2 (running):** no_sync patch removed from the workers' venvs
+  (`trainer.py` restored from `.bak-cluster`; `CLUSTER_DISABLE_NO_SYNC_PATCH=1`
+  guard added in `cluster_launch.py`), KD back ON. Rationale: with the patch,
+  collective counts depend on the warmup `accumulate` ramp arithmetic
+  (student: `warmup_epochs=5`; teacher used 0.5 and never crashed) — the only
+  remaining per-iteration count-varying mechanism. Sync-every-micro-batch is
+  lockstep by construction. If bisect 2 passes epoch 1, the permanent fix is
+  either dropping the patch for the student stage or aligning warmup
+  (constant accumulate) and re-enabling it.
+- **Guardian note:** the guardian was paused during diagnosis; its overnight
+  restart loop (41 executions, breaker-bounded) is fully logged in
+  `guardian/guardian.log`. It resumes once a config passes epoch 1.
 - **Impact:** student training cannot pass epoch 1 until resolved; teacher artifacts
   and the distill set are unaffected and reused across attempts (~15 min overhead
   per attempt: merge + teacher eval; distill/pseudo-labels are reused).

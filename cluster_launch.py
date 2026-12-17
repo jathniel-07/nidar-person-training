@@ -15,6 +15,9 @@ import threading
 
 
 def _apply_ddp_no_sync_patch() -> None:
+    if os.environ.get("CLUSTER_DISABLE_NO_SYNC_PATCH"):
+        print("[Patch] no_sync patch DISABLED via CLUSTER_DISABLE_NO_SYNC_PATCH (epoch-end desync bisect)")
+        return
     """Make Ultralytics DDP skip gradient all-reduce on gradient-accumulation micro-batches.
 
     Ultralytics' trainer calls ``loss.backward()`` on every micro-batch, so PyTorch DDP
