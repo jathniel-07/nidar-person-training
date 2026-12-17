@@ -252,6 +252,11 @@ checkpoint, evaluates it on the host GPU (P/R/mAP50/mAP50-95), tracks the best
 epoch, and applies the overfit guard — all surfaced in the dashboard's
 "Master Validation & Overfit Guard" panel.
 
+## Documentation
+
+- **[Setup & pipeline handbook](docs/PIPELINE_AND_SETUP.md)** — deep-dive: architecture, stage-by-stage flow, distributed-training mechanics, fresh-machine setup, operations.
+- **[Error & incident log](docs/ERROR_LOG.md)** — every failure, root cause, and fix.
+
 ## Error & incident log
 
 [`docs/ERROR_LOG.md`](docs/ERROR_LOG.md) documents every failure hit while bringing
