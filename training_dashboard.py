@@ -307,6 +307,10 @@ HTML = r"""<!doctype html>
     .chart-title { font-size:14px; font-weight:650; letter-spacing:.01em; }
     .chart-sub { font-size:11px; color:var(--muted-2); }
     canvas { width:100%; height:280px; display:block; }
+    #masterChart { height:240px; }
+    #gpuChart { height:200px; }
+    #clusterTable { min-width:660px; }
+    #clusterTable td, #clusterTable th { white-space:nowrap; }
 
     .log-card { min-width:0; }
     .log-window { border:1px solid var(--line); border-radius:14px; overflow:hidden; background:#050912; }
@@ -511,10 +515,13 @@ HTML = r"""<!doctype html>
           <table id="clusterTable"><thead><tr><th>Node</th><th>Role</th><th>GPU</th><th>Util</th><th>Memory</th><th>RAM avail</th><th>Temp</th><th>Power</th><th>Status</th></tr></thead><tbody></tbody></table>
         </div>
         <div class="small muted note">Remote nodes queried via SSH (set CLUSTER_SSH_PASSWORD / CLUSTER_SSH_USER if needed).</div>
-        <div class="chart-head" style="margin-top:14px;"><div class="chart-title">GPU utilization — live</div><div class="chart-sub">rolling history from dashboard polls (master · worker1 · worker2)</div></div>
-        <canvas id="gpuChart" width="900" height="200"></canvas>
       </section>
     </div>
+
+    <section class="card" style="margin-top:16px;" aria-label="GPU utilization history">
+      <div class="card-head"><div class="card-title"><span class="dot"></span> GPU Utilization — Live</div><span class="muted">rolling history from dashboard polls (master · worker1 · worker2)</span></div>
+      <canvas id="gpuChart" width="900" height="200"></canvas>
+    </section>
 
     <section class="card" style="margin-top:16px;">
       <div class="card-head"><div class="card-title"><span class="dot"></span> System / Run Info</div><span class="muted" id="sysUpdated">-</span></div>
