@@ -1761,83 +1761,91 @@ def build_online_kd_callbacks(teacher_pt: Path):
             if self.kd_disabled:
                 return _skip()
 
-            # Gather paired features in self.layer_pairs order
-            paired_s, paired_t = [], []
-            for s_idx, t_idx in self.layer_pairs:
-                if s_idx in self.s_feats and t_idx in t_feats:
-                    paired_s.append(self.s_feats[s_idx])
-                    paired_t.append(t_feats[t_idx])
-            self.s_feats.clear()
+            try:
+                # Gather paired features in self.layer_pairs order
+                paired_s, paired_t = [], []
+                for s_idx, t_idx in self.layer_pairs:
+                    if s_idx in self.s_feats and t_idx in t_feats:
+                        paired_s.append(self.s_feats[s_idx])
+                        paired_t.append(t_feats[t_idx])
+                self.s_feats.clear()
 
-            if self.cwd_aligner is None and paired_s and len(paired_s) == len(paired_t):
-                self.cwd_aligner = CWDFeatureAligner(
-                    [f.shape[1] for f in paired_s],
-                    [f.shape[1] for f in paired_t],
-                    tau=KD_TAU,
-                ).to(device)
-                self._register_aligner_params(device)
+                if self.cwd_aligner is None and paired_s and len(paired_s) == len(paired_t):
+                    self.cwd_aligner = CWDFeatureAligner(
+                        [f.shape[1] for f in paired_s],
+                        [f.shape[1] for f in paired_t],
+                        tau=KD_TAU,
+                    ).to(device)
+                    self._register_aligner_params(device)
 
-            epoch = getattr(self.trainer_ref, "epoch", 0)
-            warmup = min(1.0, float(epoch + 1) / float(max(1, KD_WARMUP_EPOCHS)))
+                epoch = getattr(self.trainer_ref, "epoch", 0)
+                warmup = min(1.0, float(epoch + 1) / float(max(1, KD_WARMUP_EPOCHS)))
 
-            # ---- 1. CWD feature loss ----
-            loss_cwd = torch.tensor(0.0, device=device)
-            if self.cwd_aligner is not None and paired_s and len(paired_s) == len(paired_t):
-                loss_cwd = self.cwd_aligner(paired_s, paired_t) * KD_LAMBDA_CWD * warmup
+                # ---- 1. CWD feature loss ----
+                loss_cwd = torch.tensor(0.0, device=device)
+                if self.cwd_aligner is not None and paired_s and len(paired_s) == len(paired_t):
+                    loss_cwd = self.cwd_aligner(paired_s, paired_t) * KD_LAMBDA_CWD * warmup
 
-            # ---- 2. Head BCKD + DFL (pairs from effective-stride matching; teacher maps resampled) ----
-            loss_bckd = torch.tensor(0.0, device=device)
-            loss_dfl_kd = torch.tensor(0.0, device=device)
-            s_head = _head_to_scale_maps(preds[1] if isinstance(preds, tuple) else preds)
+                # ---- 2. Head BCKD + DFL (pairs from effective-stride matching; teacher maps resampled) ----
+                loss_bckd = torch.tensor(0.0, device=device)
+                loss_dfl_kd = torch.tensor(0.0, device=device)
+                s_head = _head_to_scale_maps(preds[1] if isinstance(preds, tuple) else preds)
 
-            if s_head is None or t_head is None:
-                if not self._warned_head:
-                    print("[Online KD] WARNING: unrecognised Detect-head output format - "
-                          "head logit/DFL distillation is skipped (CWD still active).")
-                    self._warned_head = True
-            else:
-                n_scales = 0
-                for m in self.meta:
-                    if m["fallback"]:
-                        continue                                  # feature-only pair
-                    s_hidx = self.s_head_pos.get(m["s_idx"])
-                    t_hidx = self.t_head_pos.get(m["t_idx"])
-                    if s_hidx is None or t_hidx is None or s_hidx >= len(s_head) or t_hidx >= len(t_head):
-                        continue
-                    sf = s_head[s_hidx].float()
-                    tf = t_head[t_hidx].detach().float()
-                    size = sf.shape[-2:]
-                    t_reg = _resample_map(tf[:, :-1], size, "avg")
-                    t_cls = _resample_map(tf[:, -1:], size, "max")
-                    s_cls = sf[:, -1:, :, :]
-                    t_obj = torch.sigmoid(t_cls)
-                    fg_weight = torch.maximum(t_obj, (t_obj - torch.sigmoid(s_cls)).abs()).detach()
+                if s_head is None or t_head is None:
+                    if not self._warned_head:
+                        print("[Online KD] WARNING: unrecognised Detect-head output format - "
+                              "head logit/DFL distillation is skipped (CWD still active).")
+                        self._warned_head = True
+                else:
+                    n_scales = 0
+                    for m in self.meta:
+                        if m["fallback"]:
+                            continue                                  # feature-only pair
+                        s_hidx = self.s_head_pos.get(m["s_idx"])
+                        t_hidx = self.t_head_pos.get(m["t_idx"])
+                        if s_hidx is None or t_hidx is None or s_hidx >= len(s_head) or t_hidx >= len(t_head):
+                            continue
+                        sf = s_head[s_hidx].float()
+                        tf = t_head[t_hidx].detach().float()
+                        size = sf.shape[-2:]
+                        t_reg = _resample_map(tf[:, :-1], size, "avg")
+                        t_cls = _resample_map(tf[:, -1:], size, "max")
+                        s_cls = sf[:, -1:, :, :]
+                        t_obj = torch.sigmoid(t_cls)
+                        fg_weight = torch.maximum(t_obj, (t_obj - torch.sigmoid(s_cls)).abs()).detach()
 
-                    bce_kd = F.binary_cross_entropy_with_logits(
-                        s_cls / KD_TAU, torch.sigmoid(t_cls / KD_TAU), reduction="none")
-                    loss_bckd = loss_bckd + (fg_weight * bce_kd).mean() * (KD_TAU ** 2)
+                        bce_kd = F.binary_cross_entropy_with_logits(
+                            s_cls / KD_TAU, torch.sigmoid(t_cls / KD_TAU), reduction="none")
+                        loss_bckd = loss_bckd + (fg_weight * bce_kd).mean() * (KD_TAU ** 2)
 
-                    if sf.shape[1] - 1 == 64 and t_reg.shape[1] == 64:
-                        B, _, H, W = sf.shape
-                        fg_mask = (t_obj > 0.30).squeeze(1)
-                        if fg_mask.any():
-                            s_dfl = sf[:, :64].permute(0, 2, 3, 1).reshape(B, H, W, 4, 16)[fg_mask]
-                            t_dfl = t_reg.permute(0, 2, 3, 1).reshape(B, H, W, 4, 16)[fg_mask]
-                            t_prob = _rescale_dfl_probs(F.softmax(t_dfl / KD_TAU, dim=-1), m["ratio"])
-                            loss_dfl_kd = loss_dfl_kd + (KD_TAU ** 2) * F.kl_div(
-                                F.log_softmax(s_dfl / KD_TAU, dim=-1), t_prob, reduction="batchmean")
-                    n_scales += 1
+                        if sf.shape[1] - 1 == 64 and t_reg.shape[1] == 64:
+                            B, _, H, W = sf.shape
+                            fg_mask = (t_obj > 0.30).squeeze(1)
+                            if fg_mask.any():
+                                s_dfl = sf[:, :64].permute(0, 2, 3, 1).reshape(B, H, W, 4, 16)[fg_mask]
+                                t_dfl = t_reg.permute(0, 2, 3, 1).reshape(B, H, W, 4, 16)[fg_mask]
+                                t_prob = _rescale_dfl_probs(F.softmax(t_dfl / KD_TAU, dim=-1), m["ratio"])
+                                loss_dfl_kd = loss_dfl_kd + (KD_TAU ** 2) * F.kl_div(
+                                    F.log_softmax(s_dfl / KD_TAU, dim=-1), t_prob, reduction="batchmean")
+                        n_scales += 1
 
-                if n_scales:
-                    loss_bckd = (loss_bckd / n_scales) * KD_LAMBDA_LOGIT * warmup
-                    loss_dfl_kd = (loss_dfl_kd / n_scales) * KD_LAMBDA_DFL * warmup
-                elif not self._warned_head:
-                    print("[Online KD] WARNING: no usable head scale pairs - head logit/DFL distillation skipped.")
-                    self._warned_head = True
+                    if n_scales:
+                        loss_bckd = (loss_bckd / n_scales) * KD_LAMBDA_LOGIT * warmup
+                        loss_dfl_kd = (loss_dfl_kd / n_scales) * KD_LAMBDA_DFL * warmup
+                    elif not self._warned_head:
+                        print("[Online KD] WARNING: no usable head scale pairs - head logit/DFL distillation skipped.")
+                        self._warned_head = True
 
-            # KD runs on every Nth batch only: scale up so the average KD strength is unchanged
-            kd_total = (loss_cwd + loss_bckd + loss_dfl_kd) * batch_size
-            return gt_loss + kd_total, loss_items
+                # KD runs on every Nth batch only: scale up so the average KD strength is unchanged
+                kd_total = (loss_cwd + loss_bckd + loss_dfl_kd) * batch_size
+                return gt_loss + kd_total, loss_items
+            except torch.cuda.OutOfMemoryError:
+                free_gpu()
+                self.kd_disabled = True
+                print("[Online KD] CUDA OOM in KD loss -> KD DISABLED for the rest of training (GT loss continues).")
+                self.remove_student_hooks()
+                self.s_feats.clear()
+                return gt_loss, loss_items
 
     state = {"criterion": None}
 

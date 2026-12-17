@@ -125,7 +125,7 @@ WORKER_PROBE = r"""
 echo "UPTIME_P=$(uptime -p 2>/dev/null)"
 nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null | head -1
 free -m | awk 'NR==2{print "RAM_AVAIL_MB="$7} NR==3{print "SWAP_USED_MB="$3}'
-echo "MAIN_PROCS=$(pgrep -c -f '[w]orker_launch.py' || echo 0)"
+echo "MAIN_PROCS=$(pgrep -f '[w]orker_launch.py' | wc -l)"
 echo "OOM_COUNT=$(echo PASS | sudo -S dmesg 2>/dev/null | grep -ci 'out of memory' || echo 0)"
 echo "LOAD=$(uptime | sed 's/.*load average: //')"
 df -h ~ | tail -1 | awk '{print "DISK_AVAIL="$4}'
@@ -149,8 +149,8 @@ def probe_worker(cfg, host, password):
             info[k.strip()] = v.strip()
     for k in ("RAM_AVAIL_MB", "SWAP_USED_MB", "MAIN_PROCS", "OOM_COUNT"):
         try:
-            info[k.lower()] = int(str(info.get(k, "0")).strip())
-        except ValueError:
+            info[k.lower()] = int(str(info.get(k, "0")).strip().splitlines()[0])
+        except (ValueError, IndexError):
             info[k.lower()] = 0
     info["mount_ok"] = str(info.get("MOUNT_OK", "0")) == "1"
     return info
@@ -226,14 +226,22 @@ def detect(tel, hist):
     # no new batch lines (dashboard still shows the previous run's last batch).
     grace_until = float(hist.get("restart_grace_until", 0) or 0)
     in_grace = time.time() < grace_until
-    # dead ranks (only meaningful while a run is supposed to be active)
+    # dead ranks (only meaningful while a run is supposed to be active).
+    # Debounced: a single miscounted probe (ssh truncation, momentary pgrep race
+    # during process respawn) must never trigger a restart - require 2
+    # consecutive dead readings (~2 min) before RANK_DEAD fires.
     w = tel["workers"]
     mains = {n: info.get("main_procs") for n, info in w.items() if info.get("reachable")}
     if active_phase or tel["master"].get("log_age_s", 9999) < 1800:
+        dead_counts = hist.setdefault("rank_dead_counts", {})
         for name, cnt in mains.items():
             if cnt == 0:
-                out.append({"code": "RANK_DEAD", "severity": "critical",
-                            "detail": f"{name} has no worker_launch main process"})
+                dead_counts[name] = dead_counts.get(name, 0) + 1
+                if dead_counts[name] >= 2:
+                    out.append({"code": "RANK_DEAD", "severity": "critical",
+                                "detail": f"{name} has no worker_launch main process ({dead_counts[name]} consecutive probes)"})
+            else:
+                dead_counts[name] = 0
     # batch stall: same (epoch,batch) for STALL_CHECKS consecutive healthy polls.
     # Suppressed outside true training stages and during post-restart grace, where
     # the dashboard legitimately replays the previous run's frozen batch counter.

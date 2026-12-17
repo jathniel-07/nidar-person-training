@@ -20,7 +20,7 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
 | ERR-07 | Standalone `model.val()` crashes pre-training | Teacher eval (trust path) | Validator calls `dist.get_world_size()` on an uninitialized group (RANK env set, no train ran) | ✅ |
 | ERR-08 | Rank1 `FileNotFoundError: data_merged.yaml` | Rank1 startup | Rank0 `rmtree`s rebuilt `datasets/merged` while rank1 arrives | ✅ |
 | ERR-09 | KD callback `AttributeError: 'DistributedDataParallel' object has no attribute 'model'` | Student start | Callback assumes unwrapped model; DDP hands it the wrapper | ✅ |
-| ERR-10 | Epoch-end collective desync (identical SeqNum 3965 every attempt) | Student epoch 1 → val | One extra/missing collective vs peer at epoch boundary (under bisect) | 🟠 |
+| ERR-10 | Epoch-end collective desync (identical SeqNum 3965 every attempt) | Student epoch 1 → val | **KD aligner CUDA OOM kills one rank at epoch tail** → peer hangs at next collective. Fixed with OOM guard around KD loss | ✅ |
 | ERR-11 | Rate fluctuations + ~20 s stalls; stall window 10 img/s | Student epoch 1 | sshfs JPEG reads (~35 MB/s), RAM/swap thrash, KD bursts, dense batches | 🔧 |
 | ERR-12 | RAM OOM at epoch-1 validation spawn (batch16 + disk cache) | Student epoch 1 val | 8+8 workers + `.npy` cache + 9.6 GB main RSS on 14 GB node | ✅ (mitigated) |
 | ERR-13 | Guardian kills a healthy starting run (false GPU_IDLE) | Guardian v1 live test | GPU-idle/stall rules fire during merge phase; `kill_leftovers` was model-selectable | ✅ |
@@ -238,6 +238,26 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
   not killed at the old diagnostic 600 s. Guard-env semantics note:
   `CLUSTER_DISABLE_NO_SYNC_PATCH=0/false/no` must read as *enabled* — a plain
   truthiness check on `"0"` silently kept the patch off during one attempt.
+- **Resolution (17 Dec, epoch 1 PASSES):** the lagging rank was dying of
+  **CUDA OOM inside the KD criterion** (`F.kl_div` in `CWDFeatureAligner.forward`,
+  captured traceback on worker2; 3 historical `OutOfMemoryError` traces were
+  sitting in worker2's own log all along, hidden by tee buffering in the shared
+  log). Memory peaks at epoch tail (fragmentation + dense batches + teacher
+  activations), the OOMing rank exits, and its peer hangs at the next collective
+  until the watchdog dump — hence the alternating lagging side and identical
+  SeqNum. Bisects exonerated KD *presence* (crash persisted with KD off at
+  batch 16 because the same unguarded aligner/head loss code paths in
+  `DistillationCriterion.__call__`… plus dataloader stalls), spawn/forkserver,
+  persistent workers, val workers, and the no_sync patch (counts matched with
+  it off). **Fix:** wrap the entire KD loss computation in
+  `try/except torch.cuda.OutOfMemoryError` → free GPU, disable KD for the rest
+  of the run, continue on GT loss (never kill the rank). Config settled at
+  batch 16 / KD chunk 2 / workers 0 / no_sync on / timeout 3600 s.
+  Result: first completed student epoch + checkpoint; master-node evaluation
+  of epoch 1: P 0.276 · R 0.245 · mAP50 0.152 · mAP50-95 0.048 (early-epoch
+  baseline, expected to climb). A post-fix guardian false-positive (single
+  miscounted probe → unnecessary rank restart, ERR-13 follow-up) was hardened
+  with probe-count parsing fixes and 2-cycle RANK_DEAD debounce.
 - **Guardian note:** the guardian was paused during diagnosis; its overnight
   restart loop (41 executions, breaker-bounded) is fully logged in
   `guardian/guardian.log`. It resumes once a config passes epoch 1.
