@@ -1,0 +1,316 @@
+# NIDAR Training — Error & Incident Log
+
+**Cluster:** 2-node DDP — worker1 `10.42.0.3` (RTX 4070 12 GB) + worker2 `10.42.1.156`
+(RTX 4070 12 GB), dataset/GUI host `10.42.0.1` (RTX 5050) serving the project over sshfs.
+**Software:** Python 3.14.4 · PyTorch 2.14.0+cu130 · Ultralytics 8.4.183 ·
+NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
+**Period covered:** 15–17 Dec 2026 (teacher epochs 38–66, first student attempts).
+**Status key:** ✅ FIXED & VERIFIED · 🔧 FIXED, MONITORING · 🟠 OPEN / UNDER INVESTIGATION
+
+## Summary table
+
+| ID | Error | Stage | Root cause | Status |
+|---|---|---|---|---|
+| ERR-01 | Kernel OOM-kills a rank during validation | Teacher epoch 39 val | Ultralytics doubles val workers (`workers*2`) on top of resident train workers; 14 GB RAM exceeded | ✅ |
+| ERR-02 | Rank 0 hangs 3 h after worker2 reboots mid-epoch | Teacher epoch 42 | Peer death → NCCL watchdog timeout (10800 s) | 🔧 (guardian) |
+| ERR-03 | GUI shows worker2 offline/blank | Dashboard | Worker1 `nft` FORWARD REJECT (NM shared mode) + GPU agent down | ✅ |
+| ERR-04 | `nvidia-smi` NVML mismatch; `model.to(cuda)` asserts | Worker2 | Userspace driver 595.112 vs kernel module 595.84 after apt upgrade, no reboot | ✅ |
+| ERR-05 | Pseudo-label build races between ranks | Distill | Both ranks `rmtree`+rebuild shared `datasets/distill` | ✅ |
+| ERR-06 | Second `train()` in-process impossible | Student start | `init_process_group` twice → `ValueError`; Ultralytics never destroys the group | ✅ |
+| ERR-07 | Standalone `model.val()` crashes pre-training | Teacher eval (trust path) | Validator calls `dist.get_world_size()` on an uninitialized group (RANK env set, no train ran) | ✅ |
+| ERR-08 | Rank1 `FileNotFoundError: data_merged.yaml` | Rank1 startup | Rank0 `rmtree`s rebuilt `datasets/merged` while rank1 arrives | ✅ |
+| ERR-09 | KD callback `AttributeError: 'DistributedDataParallel' object has no attribute 'model'` | Student start | Callback assumes unwrapped model; DDP hands it the wrapper | ✅ |
+| ERR-10 | Epoch-end collective desync (identical SeqNum 3965 every attempt) | Student epoch 1 → val | One extra/missing collective vs peer at epoch boundary (under bisect) | 🟠 |
+| ERR-11 | Rate fluctuations + ~20 s stalls; stall window 10 img/s | Student epoch 1 | sshfs JPEG reads (~35 MB/s), RAM/swap thrash, KD bursts, dense batches | 🔧 |
+| ERR-12 | RAM OOM at epoch-1 validation spawn (batch16 + disk cache) | Student epoch 1 val | 8+8 workers + `.npy` cache + 9.6 GB main RSS on 14 GB node | ✅ (mitigated) |
+| ERR-13 | Guardian kills a healthy starting run (false GPU_IDLE) | Guardian v1 live test | GPU-idle/stall rules fire during merge phase; `kill_leftovers` was model-selectable | ✅ |
+| ERR-14 | Bind-mounting a local copy over sshfs fails | Speed optimisation | Kernel refuses bind mount onto a FUSE subdirectory | ✅ (workaround) |
+| ERR-15 | GitHub/Ollama downloads die (TLS/DNS timeouts) | Tooling on master | Master's flapping IPv6 route + DNS timeouts to github.com / R2 | 🔧 |
+| ERR-16 | Orphaned dataloader workers survive crashes | Post-crash cleanup | SIGKILLed mains leave forkserver/spawn workers holding GPU contexts | 🔧 |
+
+---
+
+## ERR-01 — Validation RAM OOM (teacher epoch 39) ✅
+
+- **Symptom:** kernel `Out of memory: Killed process … (python)` on worker2 during
+  epoch-39 validation; rank0 then hung in NCCL; epoch-39 checkpoint never saved.
+- **Evidence:** dmesg OOM at val spawn; 10 train workers resident + Ultralytics
+  `build_dataloader` uses `workers * 2` for the validation loader → 30 processes on a
+  14 GB node.
+- **Fix:** patch the venv on both workers (`models/yolo/detect/train.py:100`):
+  `workers * 2 → workers` (marker `_cluster_val_workers_patch`, backup kept, compiles);
+  worker2 dataloader workers 10 → 8.
+- **Prevention:** any val-param change must respect `train_workers + val_workers` RAM
+  on 14 GB nodes; swap added later (ERR-12).
+
+## ERR-02 — Peer reboot → 3-hour watchdog hang ✅/🔧
+
+- **Symptom:** worker2 rebooted ~18:07 mid-epoch-42 (cause not retained in logs —
+  previous-boot journal shows memory-pressure kills, no panic). Rank0 froze at batch
+  1,930; elapsed jumped 9:51 → 3:09:52 when the 10800 s NCCL watchdog fired at 21:05.
+- **Workaround used:** detect via GPU-idle + log staleness, reconfigure the rebooted
+  worker (route/sshfs/GPU lock), relaunch both ranks from `last.pt`.
+- **Permanent mitigation:** systemd persistence units (`nidar-cluster`, `nidar-mount`)
+  restore route/mount/clocks/governor automatically; the local-AI guardian (ERR-13
+  section) now detects dead ranks in ~2 min instead of 3 h.
+
+## ERR-03 — GUI cluster panel wrong for worker2 ✅
+
+- **Symptoms (two):** (a) worker2 row errored `Connection refused` from the master
+  dashboard; (b) later the row was blank.
+- **Causes:** (a) NetworkManager shared-mode `REJECT` rules in worker1's
+  `ip filter FORWARD` chain for the interconnect segment (1.79M packets / 7.7 GB
+  rejected) blocked routed SSH/HTTP master→worker2 — earlier nft attempts had syntax
+  errors and never landed; (b) worker2's `nvidia-smi` broken by ERR-04, so its GPU
+  agent returned no GPUs.
+- **Fix:** insert FORWARD accepts at chain top (`enp2s0→enp0s31f6` tcp/22 + tcp/8767 +
+  established/related back); run `gpu_agent.py` on worker2; agent gained a torch
+  fallback (`torch.cuda.mem_get_info`) for NVML failures. Verified via
+  `/api/status` (all nodes `ok=True`) and direct SSH/agent probes.
+- **Note:** the `:8765` dashboard served from worker1 has a stale baked-in node list;
+  the supported GUI is `:8766` on the master.
+
+## ERR-04 — NVIDIA driver/userspace NVML mismatch ✅
+
+- **Symptoms:** `Failed to initialize NVML: Driver/library version mismatch
+  (NVML library version: 595.112)`; later
+  `RuntimeError: NVML_SUCCESS == … PeerToPeerAccess.cpp:83` on `model.to('cuda')`
+  during pseudo-label/eval predict paths. Training itself (torch CUDA) unaffected.
+- **Cause:** apt upgraded userspace to 595.112.07; kernel module stayed 595.84;
+  `/var/run/reboot-required` present.
+- **Fix:** reboot worker2 (module now 595.112.07, `nvidia-smi` + predict verified);
+  gpu_agent torch fallback as interim tolerance. **Lesson:** after any NVIDIA driver
+  upgrade, reboot before trusting `nvidia-smi`-based tooling.
+
+## ERR-05 — Pseudo-label (distill) build race ✅
+
+- **Bug:** every rank called `build_distill_dataset()`, which `rmtree`s and recreates
+  the shared `datasets/distill` — rank1 could delete the tree rank0 was writing
+  (`FileNotFoundError`) or collide in `mkdir` (`FileExistsError`).
+- **Fix:** `build_distill_once()` in `advance_training.py` — only rank 0 writes;
+  it publishes a run-unique token marker (broadcast when a process group exists,
+  mtime handshake otherwise); other ranks poll (≤6 h) and reuse the same YAML.
+  Later hardened with a **reuse shortcut**: rank0 skips the ~28 min rebuild when
+  marker+YAML exist, label count equals the merged-train count, and the marker is
+  newer than the teacher checkpoint (delete `datasets/distill/` to force rebuild).
+- **Verified live:** `rank 1: waiting for rank 0…` → `rank 0 finished → published
+  marker` → `rank 1: dataset ready`; reuse path taken on subsequent relaunches.
+
+## ERR-06 — Second `train()` in one process (student could never start) ✅
+
+- **Bug:** teacher → student → rect-FT are sequential `train()` calls in one process.
+  PyTorch 2.14 raises `ValueError: trying to initialize the default process group
+  twice!` (reproduced in isolation), and Ultralytics never calls
+  `destroy_process_group`.
+- **Fix:** `cluster_launch.py` wraps `BaseTrainer._setup_ddp`: if a group with the
+  same world size already exists, stub `init_process_group` to a no-op for the
+  duration of the original setup (device/accelerator setup still runs), then restore
+  it. Mismatched world size is a hard error.
+- **Verified:** student trainings since then log
+  `[Patch] _setup_ddp: reusing the existing default process group`.
+
+## ERR-07 — Standalone validation on an uninitialized process group ✅
+
+- **Symptom:** with `--trust-teacher` (teacher training skipped), the first
+  `evaluate_all()` crashed: validator `gather_stats()` → `dist.get_world_size()` →
+  `ValueError: Default process group has not been initialized`.
+- **Cause:** Ultralytics derives `RANK` from `WORLD_SIZE` env (set by the launcher),
+  so the validator always takes the DDP path — but no `train()` ever created the group.
+- **Fix:** `safe_val()` calls `_ensure_process_group()` first: initializes the default
+  group from launcher env (NCCL, rank/world from `RANK`/`WORLD_SIZE`, 3 h timeout)
+  when multi-rank env is present and no group exists. Both ranks rendezvous there by
+  construction (same pipeline stage), and later `train()` reuses it via ERR-06's patch.
+- **Verified:** teacher eval completes (val mAP50-95 0.327 reproduced across relaunches).
+
+## ERR-08 — Rank1 races rank0's merged-dataset rebuild ✅
+
+- **Symptom:** rank1 died at `compute_recall_breakdown`:
+  `FileNotFoundError: …/datasets/merged/data_merged.yaml`.
+- **Cause:** rank0 `rmtree`s and rebuilds `datasets/merged` at startup; rank1's stub
+  `merge_datasets()` returned immediately with paths that were mid-rebuild.
+- **Fix:** rank1 stub now waits until `data_merged.yaml` **and** all per-source YAMLs
+  exist and are mtime-stable for 15 s (the real merge writes YAMLs only at its end),
+  with a 1 h timeout. No collectives involved (plain file polling).
+
+## ERR-09 — KD callback assumes an unwrapped model ✅
+
+- **Symptom:** student start crashed both ranks:
+  `AttributeError: 'DistributedDataParallel' object has no attribute 'model'`
+  at `detect_kd_layer_pairs(trainer.model, …)` (`advance_training.py`, KD callback).
+- **Cause:** under DDP the trainer hands callbacks the DDP wrapper (`.module`);
+  all `.model[...]` accesses, hook registration, `init_criterion()` and the
+  `criterion` assignment must target the unwrapped `DetectionModel`. Setting
+  `.criterion` on the wrapper would silently not take effect in the wrapped module's
+  `loss()`.
+- **Fix:** `_unwrap_ddp()` helper used in the KD callback (pair detection,
+  `init_criterion()`, criterion assignment, teardown) plus defensively inside
+  `_detect_head_source_indices()` and `_feature_strides_by_probe()` (probe also avoids
+  DDP collectives). Verified against a fake-DDP-wrapped real YOLO11n: identical head
+  indices `[16, 19, 22]` and strides wrapped vs bare; live run logs
+  `Engine attached with 3 feature-pair(s)`.
+
+## ERR-10 — Epoch-end collective desync (SeqNum 3965) 🟠 OPEN
+
+- **Symptom (every student attempt, all configs):** epoch 1 trains fully, then at the
+  epoch→validation transition the ranks desync permanently and die with NCCL
+  watchdog errors. No epoch has ever completed validation; `results.csv` for the
+  student has never been created. Guardian restarts reproduced the identical crash
+  every ~40 min overnight (41 logged executions on 16–17 Dec).
+- **FlightRecorder evidence (attempt of 17 Dec):**
+  - Both ranks completed 3,964 collectives in lockstep.
+  - Rank1's #3965 = `BROADCAST(16)` from `trainer.validate()` (`trainer.py:942`,
+    EMA-buffer sync loop: `for buffer in self.ema.ema.buffers(): dist.broadcast(…)`);
+    rank1 raced ahead enqueueing up to #4252 (all EMA broadcasts, async).
+  - Rank0's #3965 = `ALLREDUCE(2403028)` (gradient sync), then #3966/#3967, then
+    **silence for the full 600 s timeout** — rank0 never reached `validate()`.
+  - Net error on rank1: `message truncated: receiving 1048576 bytes instead of 65536`
+    (proxy size-mismatch detection), then `ncclInvalidUsage` abort; rank0 follows
+    with `ncclRemoteError` (peer exited). Forkserver `UnpicklingError: pickle data
+    was truncated` on both ranks is a *downstream effect* of the watchdog abort
+    (val-worker spawn interrupted), not the cause.
+- **Ruled out with evidence:** kernel/systemd OOM (no new kills in dmesg/journal;
+  `/dev/shm` 0–1%; FD count ~16 vs limit 1024); loader-length asymmetry (22,770
+  images+labels identical on master and both local copies); NaN-recovery (broadcast-
+  synced in Ultralytics, and no-ops at epoch == start); OOM-retry (re-raises in DDP,
+  `RANK != -1`); overfit guard (no collectives, inactive before epoch 30);
+  KD criterion in validation (returns GT-only loss when `student_model.training`
+  is False); NIC hardware alone (EEE off + GRO/GSO/TSO off + MTU 1500 applied on
+  both workers after — crash persists identically).
+- **Working interpretation:** exactly one collective-count divergence inside epoch 1
+  (rank1 skips one, or rank0 performs one extra), invisible until the epoch-end
+  transition because the no_sync patch only syncs on optimizer steps and the partial
+  final accumulate window runs unsynced on both ranks. Prime suspects: warmup
+  `accumulate` ramp interaction with the no_sync patch at the final partial window,
+  or the KD aligner optimizer registration changing step behaviour on one rank.
+- **Diagnostics in progress:** FlightRecorder attempt (this capture); **bisect
+  attempt with online KD disabled** (`DISABLE_KD=1` in `worker_launch.py`) launched
+  17 Dec — if epoch 1 passes, KD is implicated; if it crashes identically, the
+  accumulate/no_sync pattern is. Next levers if needed: skip EMA broadcasts in
+  `validate()` (monkeypatched), align accumulate across ranks explicitly.
+- **Impact:** student training cannot pass epoch 1 until resolved; teacher artifacts
+  and the distill set are unaffected and reused across attempts (~15 min overhead
+  per attempt: merge + teacher eval; distill/pseudo-labels are reused).
+
+## ERR-11 — Rate fluctuations and ~20 s stalls 🔧
+
+Measured on student epoch 1 (batch 16 global, local copies — the best config so far):
+
+- 200-batch windows swing **63 → 34 → 59 → 58 → 23 → 36 → 41 → 16 img/s**
+  (best steady ~63 img/s vs 43 img/s at batch 4; epoch average ~36 img/s).
+- **9 stalls of ~19–23 s** (batches 268–270, 885–889 ≈ 61 s freeze, 1181, 1393,
+  1419). Stalls occur at low instance counts too (1–10), so they are **not**
+  density-driven; they correlate with the RAM-pressure windows (worker2 available
+  RAM fell to 604 MiB; swap engaged on both nodes).
+- Contributors, in order: (1) **sshfs JPEG reads** (~35 MB/s + latency spikes;
+  worker2 GPU sampled at 0% while starved — fixed by local NVMe copies, see
+  ERR-14 workaround); (2) **RAM/swap thrash** at validation-adjacent peaks
+  (mitigated: workers 6→4, 16 GB swap, `vm.swappiness=10`); (3) KD teacher bursts
+  every 2nd batch and dense-batch compute variance (minor, inherent);
+  (4) first-epoch page-cache warming.
+- A 90 s measurement window once averaged **10.1 img/s** vs 43 img/s steady —
+  i.e. long stalls, not low peak throughput, dominate the loss. Epoch-1 elapsed
+  10:26 for 1,424 iterations (batch 8/rank) ≈ 36 img/s effective.
+
+## ERR-12 — RAM OOM at epoch-1 validation spawn (batch 16 + disk cache) ✅ mitigated
+
+- **Symptom:** with `STUDENT_BATCH=16` + `.npy` disk cache + 8 workers (rank1),
+  worker2's main process was kernel-OOM-killed at the epoch-1 validation spawn
+  (`anon-rss: 9.1 GB`, total-vm 88 GB); rank0's forkserver spawn then failed with
+  `pickle data was truncated` (peer death mid-spawn) and NCCL tore down.
+- **Fix (all applied):** dataloader workers 8 → 6 → **4 per rank**; cache reverted
+  `disk → off` (local NVMe reads are fast; the val loader had also written 20 GB of
+  `.npy` into the *shared* merged tree — cleaned up); **16 GB swapfile** on both
+  workers (persisted in fstab, `vm.swappiness=10`). Post-fix headroom at rest:
+  worker1 4.2 GB available, worker2 6.5 GB available.
+- **Note:** swapping converts hard OOM-kills into slowdowns (see ERR-11 stalls) —
+  it is a safety net, not a substitute for fitting workers to RAM.
+
+## ERR-13 — Guardian false-kill loop (first live test) ✅
+
+- **Sequence:** guardian (v1) relaunched dead ranks correctly, then during the
+  relaunched run's **merge phase** (GPU legitimately 0% for ~15 min) it fired
+  `GPU_IDLE`/`BATCH_STALL` false positives — the dashboard still showed the previous
+  run's frozen epoch/batch. The local model chose `kill_leftovers_w1`, which SIGKILLed
+  the healthy starting rank; a second cycle repeated it. Breaker cooldowns then
+  alternated block/allow, oscillating for ~20 min.
+- **Fixes (all live):** `kill_leftovers_*` **removed from the model-selectable
+  allowlist** (executor-internal only, used inside restarts); stage-aware detection
+  (idle/stall suppressed unless pipeline stage ∈ {teacher_train, student_train,
+  rect_ft, distill}); 20-min post-restart grace suppressing idle/stall;
+  **global** 900 s cooldown between *any* two mutating actions; heartbeat verdicts
+  can never execute without a concurrent anomaly. Guardian version committed to the
+  repo (`guardian/local_ai_guardian.py`).
+- **Verified:** subsequent cycles during healthy training/eval are quiet
+  (`anomalies=[]`); a genuine GPU-idle blip correctly produced `notify_only`.
+
+## ERR-14 — Bind-mount over sshfs refused by kernel ✅ workaround
+
+- **Attempt:** bind-mount a local NVMe copy of `datasets/distill` over the sshfs
+  mountpoint directory for transparent speed (worked on a normal `/mnt` dir,
+  failed on the FUSE subdirectory: `bind … failed`, exit 32).
+- **Workaround (in use):** per-rank local distill copy at `~/nidar_local/distill`
+  with a per-rank local YAML (`worker_launch.py` wraps `build_distill_once`:
+  sync-if-stale via label counts, rewrite `path:` to the local copy, val/test paths
+  still reference the shared merged set for once-per-epoch validation).
+  No root mounts or reboot persistence needed (copy lives on local NVMe).
+
+## ERR-15 — Master laptop network stalls external downloads 🔧
+
+- **Symptoms:** repeated TLS handshake timeouts / DNS i/o timeouts to
+  `github.com`, `api.github.com`, and the Ollama registry (R2) — device-code login
+  POSTs and the `qwen2.5-coder:7b` pull died mid-flight; one token POST failed with
+  `network is unreachable` over IPv6.
+- **Cause:** flapping IPv6 route/DNS on the master (the machine's own Cloudflare
+  tunnel script already documents IPv6-RA flaps stranding connections).
+- **Workarounds used:** temporary `/etc/hosts` IPv4 pins for github hosts (removed
+  after auth), `GODEBUG=netdns=cgo` for `gh`. The guardian runs the already-pulled
+  `qwen2.5:3b` **fully offline** (no network in its loop except LAN SSH/dashboard);
+  upgrading the guardian model to `qwen2.5-coder:7b` remains pending a healthy route.
+- **GitHub scope grants** (`delete_repo`, `user`) still pending a successful device
+  approval within the ~15 min code window; repo deletions/profile fields are staged
+  and ready to apply immediately on approval.
+
+## ERR-16 — Orphaned dataloader workers after crashes 🔧
+
+- **Symptom:** after NCCL aborts, forkserver/spawn dataloader workers survive as
+  orphans (seen holding ~600 MiB GPU context and `/dev/shm` semaphores), inflating
+  process counts and confusing health checks (`pgrep -c worker_launch` ≥ 5).
+- **Safe cleanup pattern (mandatory before every relaunch):** kill by exact bracket
+  patterns only, e.g. `pgrep -f '[w]orker_launch'`, `pkill -f 'multiprocessing[.]forkserve[r]'`,
+  `pkill -f 'multiprocessing[.]spawn[.]main'` — never bare `pkill -f worker_launch`,
+  which also matches the launching shell itself (bit us repeatedly early on).
+  Verify `pgrep -c` == 0 and GPU memory back to idle before relaunching.
+  Guardian's restart executor performs exactly this sequence internally.
+
+---
+
+## Diagnostic playbook (what actually cracked these)
+
+1. **FlightRecorder:** `TORCH_NCCL_TRACE_BUFFER_SIZE=1048576` — prints the failed
+   collective's Python stack on both ranks; decisive for ERR-10.
+2. **dmesg / journal with timestamp windows** around the death second (OOM, oomd,
+   segfaults) — negative results are evidence too (ERR-01 vs ERR-10 separation).
+3. **Dashboard APIs** (`/api/data`, `/api/status`) for progress + pipeline stage +
+   cluster GPU in one shot; the 8-stage pipeline tracker exists because epoch lines
+   alone mislead during merge/eval/distill phases.
+4. **Per-rank own logs are tee-buffered and lag** — forensics belong in the shared
+   `output/training.log` (both ranks tee there) plus `/proc/<pid>/environ` sanity
+   checks that launch env actually reached the process.
+5. **Identical SeqNum across attempts = deterministic logic bug**, not a flaky
+   network — chase the asymmetric branch in code, not the cable (though the cable
+   had its own EEE/CRC issue, now fixed).
+6. **Process-count hygiene:** count mains with the exact
+   `pgrep -f '[w]orker_launch.py --yes'` pattern and confirm etime; duplicates and
+   orphans invalidated several early "is it alive?" checks.
+
+## Open items (as of 17 Dec 2026)
+
+- 🟠 **ERR-10 epoch-end desync** — bisect attempt (KD off) in flight; targeted fix
+  follows its verdict (candidate patches prepared: skip EMA broadcasts in
+  `validate()`, align accumulate/entry sync at epoch boundary).
+- 🔧 **Guardian model upgrade** to `qwen2.5-coder:7b` (pull blocked by ERR-15);
+  `qwen2.5:3b` suffices for allowlisted triage meanwhile.
+- 🔧 **GitHub account cleanup** (4 repo deletions + profile fields) pending a
+  successful device-code approval window (ERR-15).
+- 🔧 **Pins** must be set via the web UI — GitHub removed the GraphQL pin mutation
+  (`pinRepository` no longer exists on the Mutation type).

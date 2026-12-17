@@ -246,6 +246,12 @@ Every verdict and action is audit-logged (`guardian/guardian.log`, `alerts.log`)
 It notably does **not** fire GPU-idle/batch-stall interventions during merge/eval
 phases or in the post-restart grace window, where 0% GPU is normal.
 
+## Error & incident log
+
+[`docs/ERROR_LOG.md`](docs/ERROR_LOG.md) documents every failure hit while bringing
+this pipeline up — symptoms, evidence, root causes, fixes, and the one still-open
+epoch-end collective desync — including the diagnostic playbook used to crack them.
+
 ## Configuration reference
 
 | Variable | Meaning | Reference value |
