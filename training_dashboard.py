@@ -403,6 +403,21 @@ HTML = r"""<!doctype html>
       <div class="pipe-detail" id="pipeDetail">Waiting for pipeline data…</div>
     </section>
 
+    <section class="card" style="margin-top:16px;" aria-label="Live activity">
+      <div class="card-head"><div class="card-title"><span class="dot"></span> Live Activity</div><span class="muted" id="activityUpdated">-</span></div>
+      <div class="progress-head" style="margin-bottom:8px;">
+        <div>
+          <div class="progress-title" id="activityTitle" style="font-size:18px;">Waiting…</div>
+          <div class="small" id="activityDetail">No activity parsed yet</div>
+        </div>
+        <div class="progress-pct" id="activityPct" style="font-size:22px;">—</div>
+      </div>
+      <div class="progress-track val-track" id="activityTrack" role="progressbar" aria-label="Current activity progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div class="progress-fill indeterminate" id="activityFill"></div>
+      </div>
+      <div class="pipe-detail" id="activityFeed" style="margin-top:12px;"></div>
+    </section>
+
     <section class="card" style="margin-top:16px;" aria-label="Master validation and overfit guard">
       <div class="card-head"><div class="card-title"><span class="dot"></span> Master Validation &amp; Overfit Guard</div><span class="badge" id="guardVerdict">tracking</span></div>
       <div class="pipe-line" id="guardBest">Best epoch: -</div>
@@ -792,6 +807,50 @@ function renderPipeline(pl){
   detail.innerHTML=lines.filter(Boolean).join('') || 'Stages appear here as the pipeline advances.';
 }
 
+function renderActivity(a){
+  const titleEl=document.getElementById('activityTitle');
+  if(!titleEl) return;
+  const detailEl=document.getElementById('activityDetail');
+  const pctEl=document.getElementById('activityPct');
+  const fill=document.getElementById('activityFill');
+  const track=document.getElementById('activityTrack');
+  const feedEl=document.getElementById('activityFeed');
+  document.getElementById('activityUpdated').textContent = a ? ('updated '+new Date().toLocaleTimeString()) : '-';
+  if(!a || !a.current){
+    titleEl.textContent='Waiting for activity…';
+    detailEl.textContent='No recognizable pipeline activity in the log tail yet';
+    pctEl.textContent='—';
+    fill.classList.add('indeterminate'); fill.style.width='';
+    track.setAttribute('aria-valuenow','0');
+    if(feedEl) feedEl.innerHTML='';
+    return;
+  }
+  const c=a.current;
+  titleEl.textContent=c.label||'Working…';
+  detailEl.textContent=c.detail||'';
+  if(c.percent!=null){
+    const p=clampPct(c.percent);
+    fill.classList.remove('indeterminate');
+    fill.style.width=p.toFixed(1)+'%';
+    pctEl.textContent=p.toFixed(0)+'%';
+    track.setAttribute('aria-valuenow', String(Math.round(p)));
+  } else {
+    fill.classList.add('indeterminate'); fill.style.width='';
+    pctEl.textContent='…';
+    track.setAttribute('aria-valuenow','0');
+  }
+  if(feedEl){
+    feedEl.innerHTML='';
+    (a.recent||[]).forEach(ev=>{
+      const div=document.createElement('div');
+      div.className='pipe-line mono';
+      div.style.fontSize='11.5px';
+      div.textContent = ev.percent!=null ? `${ev.label}: ${ev.detail} (${Math.round(ev.percent)}%)` : `${ev.label}: ${ev.detail}`;
+      feedEl.appendChild(div);
+    });
+  }
+}
+
 function renderMasterGuard(g){
   const badge=document.getElementById('guardVerdict');
   if(!badge) return;
@@ -860,6 +919,7 @@ function renderMetrics(data){
   const r = rows.map(r=>pick(r,['metrics/recall(B)','metrics/recall']));
   renderProgress(data.progress, run, rows);
   renderPipeline(data.pipeline);
+  renderActivity(data.activity);
   renderMasterGuard(data.master_guard);
   document.getElementById('epoch').textContent = last.epoch !== undefined ? (Number(last.epoch)+1) : ((data.progress && data.progress.epoch) || '-');
   document.getElementById('epochSub').textContent = rows.length ? `${rows.length} logged epoch(s)` : 'No epochs logged yet';
@@ -1136,7 +1196,7 @@ _EXPORT_DONE_RE = re.compile(r"NCNN model exported to:")
 
 def _current_run_segment(clean):
     """Log slice since the last cluster relaunch banner (ignores previous runs' markers)."""
-    marks = list(re.finditer(r"===== TWO-4070 DDP", clean))
+    marks = list(re.finditer(r"===== (?:TWO-4070|SOLO)\b", clean))
     return clean[marks[-1].start():] if marks else clean
 
 
@@ -1255,9 +1315,85 @@ def master_guard_status():
     return out
 
 
+def activity_status(log_text=None):
+    """Live 'what is happening now' parsed from the log tail: dataset merge,
+    SAHI slicing, label scanning/caching, dataloader builds, eval, pseudo-
+    labelling, training epochs, KD attach, export. Returns current phase +
+    detail + optional percent, plus a recent-events feed (oldest→newest)."""
+    if log_text is None:
+        log_file = Path(os.environ.get("TRAINING_LOG_FILE", str(DEFAULT_LOG)))
+        log_text = tail_file(log_file, 2_000_000)
+    seg = _current_run_segment(_strip_ansi(log_text))
+    events = []  # (pos, label, detail, percent)
+
+    def add(m, label, detail, pct=None):
+        events.append((m.start(), label, detail, pct))
+
+    for m in re.finditer(r"All datasets already on disk|Downloading dataset|download_assets", seg):
+        add(m, "Dataset download", "Roboflow datasets on disk / downloading")
+    for m in re.finditer(r"(insan|sard|visdrone)\s+(train|valid|test)\s*:\s*(\d+) images", seg):
+        add(m, "Dataset merge", f"{m.group(1)} {m.group(2)}: {m.group(3)} images")
+    for m in re.finditer(r"Dropped (\d+) non-person label lines", seg):
+        add(m, "Dataset merge", f"dropped {m.group(1)} non-person label lines")
+    for m in re.finditer(r"SAHI patches \[(\w+)\]: (\d+) \(budget (\d+)\)", seg):
+        add(m, "SAHI slicing", f"{m.group(1)} patches: {m.group(2)} / {m.group(3)}")
+    for m in re.finditer(r"Generated (\d+) zoom-controlled.*patches", seg):
+        add(m, "SAHI slicing", f"generated {m.group(1)} zoom patches")
+    for m in re.finditer(r"Scanning (\S*?)(train|valid|test|val)/labels\.cache\.\.\. (\d+) images, (\d+) backgrounds, (\d+) corrupt:.*?(\d+)%.*?(\d+)/(\d+)", seg):
+        add(m, "Label scanning", f"{m.group(2)} split: {m.group(7)}/{m.group(8)} images ({m.group(5)} corrupt)",
+            pct=float(m.group(6)))
+    for m in re.finditer(r"Caching images \(([0-9.]+)([GM]B) Disk\):\s*(\d+)%.*?(\d+)/(\d+)", seg):
+        add(m, "Caching images", f"{m.group(4)}/{m.group(5)} ({m.group(1)}{m.group(2)} disk)", pct=float(m.group(3)))
+    for m in re.finditer(r"New cache created: (\S+)", seg):
+        add(m, "Label cache", f"created {Path(m.group(1)).name}")
+    for m in re.finditer(r"Using (\d+) train, (\d+) val images", seg):
+        add(m, "Dataloader ready", f"{m.group(1)} train / {m.group(2)} val images")
+    for m in re.finditer(r"Resuming training from .*?at epoch (\d+)|Found valid trained teacher|Training TEACHER model", seg):
+        add(m, "Teacher training", "teacher training / resume")
+    for m in re.finditer(r"===== (TEACHER|STUDENT) ([A-Z ]+)\(merged\) =====", seg):
+        add(m, f"{m.group(1).title()} evaluation", m.group(2).strip().lower())
+    vm = list(_VAL_PROGRESS_RE.finditer(seg))
+    if vm:
+        g = vm[-1].groupdict()
+        add(vm[-1], "Validation", f"batch {g['batch']}/{g['total']}", pct=float(g["pct"]))
+    for m in re.finditer(r"Teacher pseudo-labelling (\d+) images", seg):
+        d = _distill_progress(seg)
+        if d:
+            add(m, "Pseudo-labelling", f"{d['done']}/{d['total']} images labelled", pct=d["percent"])
+    for m in re.finditer(r"Distillation Dataset: (\d+) GT boxes \+ (\d+) clean teacher boxes", seg):
+        add(m, "Pseudo-labelling done", f"{m.group(1)} GT + {m.group(2)} teacher boxes", pct=100.0)
+    for m in re.finditer(r"Engine attached with (\d+) feature-pair", seg):
+        add(m, "Online KD", f"attached with {m.group(1)} feature pairs")
+    tm = list(_PROGRESS_RE.finditer(seg))
+    if tm:
+        g = tm[-1].groupdict()
+        add(tm[-1], "Training", f"epoch {g['epoch']}/{g['total_epochs']} batch {g['batch']}/{g['total_batches']}",
+            pct=float(g["pct"]) if g.get("pct") else None)
+    for m in re.finditer(r"rectangular 16:9 refinement", seg):
+        add(m, "Rect fine-tune", "20-epoch rectangular refinement")
+    for m in re.finditer(r"NCNN model exported to: (\S+)", seg):
+        add(m, "Export", f"NCNN → {Path(m.group(1)).name}", pct=100.0)
+    for m in re.finditer(r"ONNX.*export|Exporting model", seg):
+        add(m, "Export", "exporting ONNX/NCNN")
+
+    if not events:
+        return {"current": None, "recent": []}
+    events.sort(key=lambda e: e[0])
+    # recent feed: last event per label kept latest, chronological, cap 10
+    recent_map = {}
+    for pos, label, detail, pct in events:
+        recent_map[label] = (pos, label, detail, pct)
+    recent = sorted(recent_map.values())[-10:]
+    cur = events[-1]
+    return {
+        "current": {"label": cur[1], "detail": cur[2], "percent": cur[3]},
+        "recent": [{"label": r[1], "detail": r[2], "percent": r[3]} for r in recent],
+    }
+
+
 def parse_training_progress(log_text, total_epochs_hint=None, completed_epochs=0):
     """Live overall + per-epoch progress parsed from the Ultralytics log tail."""
-    clean = _strip_ansi(log_text)
+    clean = _current_run_segment(_strip_ansi(log_text))
     train_matches = list(_PROGRESS_RE.finditer(clean))
     val_matches = list(_VAL_PROGRESS_RE.finditer(clean))
     last_train = train_matches[-1] if train_matches else None
@@ -1614,6 +1750,7 @@ class Handler(BaseHTTPRequestHandler):
                     rows = []
                 payload["selected"] = {"path": selected["path"], "label": selected["label"], "csv": str(csv_path), "run_dir": selected.get("run_dir"), "total_epochs": selected.get("total_epochs"), "rows": rows}
             payload["progress"] = get_training_progress(selected, rows)
+            payload["activity"] = activity_status()
             payload["master_guard"] = master_guard_status()
             payload["pipeline"] = pipeline_status()
             body = json.dumps(payload).encode("utf-8")
