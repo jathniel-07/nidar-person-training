@@ -228,6 +228,13 @@ HTML = r"""<!doctype html>
     .pipe-detail .progress-track { margin:0; }
     .pipe-line { font-size:12.5px; color:var(--muted); }
     .pipe-line b { color:var(--text); }
+    .bar { display:inline-block; vertical-align:middle; width:64px; height:8px; border-radius:99px; background:rgba(148,163,184,.16); overflow:hidden; margin-right:7px; }
+    .bar i { display:block; height:100%; border-radius:99px; background:linear-gradient(90deg,#38bdf8,#34d399); transition:width .4s ease; }
+    .bar.hot i { background:linear-gradient(90deg,#f59e0b,#ef4444); }
+    .bar.ram i { background:linear-gradient(90deg,#a78bfa,#38bdf8); }
+    .act-dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:8px; vertical-align:1px; }
+    @keyframes pipePulse { 0%,100% { box-shadow:0 0 0 1px rgba(56,189,248,.15); } 50% { box-shadow:0 0 0 5px rgba(56,189,248,.28); } }
+    .pipe-step.active { animation:pipePulse 1.8s ease-in-out infinite; }
     .progress-meta { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
     .meta-chip {
       display:inline-flex; align-items:center; gap:7px; padding:6px 11px; border-radius:999px;
@@ -491,9 +498,11 @@ HTML = r"""<!doctype html>
       <section class="card">
         <div class="card-head"><div class="card-title"><span class="dot"></span> Cluster GPUs</div><span class="muted" id="clusterUpdated">-</span></div>
         <div class="table-wrap" style="max-height:270px;">
-          <table id="clusterTable"><thead><tr><th>Node</th><th>Role</th><th>GPU</th><th>Util</th><th>Memory</th><th>Temp</th><th>Power</th><th>Status</th></tr></thead><tbody></tbody></table>
+          <table id="clusterTable"><thead><tr><th>Node</th><th>Role</th><th>GPU</th><th>Util</th><th>Memory</th><th>RAM avail</th><th>Temp</th><th>Power</th><th>Status</th></tr></thead><tbody></tbody></table>
         </div>
         <div class="small muted note">Remote nodes queried via SSH (set CLUSTER_SSH_PASSWORD / CLUSTER_SSH_USER if needed).</div>
+        <div class="chart-head" style="margin-top:14px;"><div class="chart-title">GPU utilization — live</div><div class="chart-sub">rolling history from dashboard polls (master · worker1 · worker2)</div></div>
+        <canvas id="gpuChart" width="900" height="200"></canvas>
       </section>
     </div>
 
@@ -841,11 +850,20 @@ function renderActivity(a){
   }
   if(feedEl){
     feedEl.innerHTML='';
+    const dotColors = {
+      'Dataset download': '#38bdf8', 'Dataset merge': '#38bdf8', 'SAHI slicing': '#a78bfa',
+      'Label scanning': '#34d399', 'Caching images': '#34d399', 'Label cache': '#34d399',
+      'Dataloader ready': '#34d399', 'Teacher training': '#f59e0b', 'Teacher evaluation': '#f472b6',
+      'Validation': '#f472b6', 'Pseudo-labelling': '#f59e0b', 'Pseudo-labelling done': '#34d399',
+      'Online KD': '#a78bfa', 'Training': '#38bdf8', 'Rect fine-tune': '#38bdf8',
+      'Student evaluation': '#f472b6', 'Export': '#34d399',
+    };
     (a.recent||[]).forEach(ev=>{
       const div=document.createElement('div');
       div.className='pipe-line mono';
       div.style.fontSize='11.5px';
-      div.textContent = ev.percent!=null ? `${ev.label}: ${ev.detail} (${Math.round(ev.percent)}%)` : `${ev.label}: ${ev.detail}`;
+      div.innerHTML = `<span class="act-dot" style="background:${dotColors[ev.label] || '#8fa0bd'}"></span>`;
+      div.appendChild(document.createTextNode(ev.percent!=null ? `${ev.label}: ${ev.detail} (${Math.round(ev.percent)}%)` : `${ev.label}: ${ev.detail}`));
       feedEl.appendChild(div);
     });
   }
@@ -961,22 +979,51 @@ function renderStatus(data){
     tbody.appendChild(tr);
   });
 
-  // cluster GPUs
+  // cluster GPUs (+ rolling util history chart)
   const cbody = document.querySelector('#clusterTable tbody'); cbody.innerHTML='';
+  const gpuHist = window.__gpuHist || (window.__gpuHist = {labels: [], master: [], worker1: [], worker2: []});
+  const utilOf = node => {
+    const g = (node.gpus || [])[0];
+    const v = g ? parseFloat(g.util) : NaN;
+    return Number.isFinite(v) ? v : null;
+  };
+  const byRole = {};
+  (data.cluster || []).forEach(node => { byRole[node.role] = node; });
+  gpuHist.labels.push(new Date().toLocaleTimeString());
+  ['master', 'worker1', 'worker2'].forEach(r => {
+    gpuHist[r].push(byRole[r] ? utilOf(byRole[r]) : null);
+    if (gpuHist[r].length > 120) { gpuHist[r].shift(); }
+  });
+  if (gpuHist.labels.length > 120) gpuHist.labels.shift();
+  drawChart('gpuChart', [
+    {name: 'worker1', values: gpuHist.worker1},
+    {name: 'worker2', values: gpuHist.worker2},
+    {name: 'master', values: gpuHist.master},
+  ], gpuHist.labels);
+  const bar = (pct, cls) => {
+    const p = (pct == null || !Number.isFinite(pct)) ? 0 : Math.max(0, Math.min(100, pct));
+    return `<span class="bar ${cls || ''}"><i style="width:${p.toFixed(0)}%"></i></span>`;
+  };
   (data.cluster || []).forEach(node=>{
     if(node.gpus && node.gpus.length){
       node.gpus.forEach(g=>{
         const tr=document.createElement('tr');
         const status = node.ok ? (node.local ? 'local' : 'online') : 'offline';
         const statusClass = node.ok ? (node.local ? 'local' : 'ok') : 'bad';
-        tr.innerHTML = `<td class="mono">${node.ip}${node.local?' <span class="muted">· this node</span>':''}</td><td>${node.role||'-'}</td><td>${g.name||'-'} [${g.index}]</td><td>${g.util||'-'}</td><td>${g.memory||'-'}</td><td>${g.temp||'-'}</td><td>${g.power||'-'}</td><td><span class="status-pill ${statusClass}">${status}</span></td>`;
+        const u = parseFloat(g.util);
+        const memParts = String(g.memory || '').split('/');
+        const memPct = memParts.length === 2 ? (parseFloat(memParts[0]) / parseFloat(memParts[1]) * 100) : NaN;
+        const host = node.host || {};
+        const ramPct = host.ram_total_mb ? (host.ram_avail_mb / host.ram_total_mb * 100) : NaN;
+        const ramCell = host.ram_avail_mb != null ? `${bar(ramPct, 'ram')}${(host.ram_avail_mb/1024).toFixed(1)} GB` : '-';
+        tr.innerHTML = `<td class="mono">${node.ip}${node.local?' <span class="muted">· this node</span>':''}</td><td>${node.role||'-'}</td><td>${g.name||'-'} [${g.index}]</td><td>${bar(u, u >= 90 ? 'hot' : '')}${g.util||'-'}</td><td>${bar(memPct, memPct >= 85 ? 'hot' : '')}${g.memory||'-'}</td><td>${ramCell}</td><td>${g.temp||'-'}</td><td>${g.power||'-'}</td><td><span class="status-pill ${statusClass}">${status}</span></td>`;
         cbody.appendChild(tr);
       });
     } else {
       const tr=document.createElement('tr');
       const status = node.ok ? 'no gpu' : 'offline';
       const statusClass = node.ok ? 'warn' : 'bad';
-      tr.innerHTML = `<td class="mono">${node.ip}${node.local?' <span class="muted">· this node</span>':''}</td><td>${node.role||'-'}</td><td colspan="5" class="muted">${node.ok ? 'No GPUs reported' : 'Could not query GPUs'}</td><td><span class="status-pill ${statusClass}">${status}</span></td>`;
+      tr.innerHTML = `<td class="mono">${node.ip}${node.local?' <span class="muted">· this node</span>':''}</td><td>${node.role||'-'}</td><td colspan="6" class="muted">${node.ok ? 'No GPUs reported' : 'Could not query GPUs'}</td><td><span class="status-pill ${statusClass}">${status}</span></td>`;
       cbody.appendChild(tr);
     }
   });
@@ -1644,7 +1691,8 @@ def query_gpus_remote(ip):
             data = json.loads(resp.read().decode("utf-8"))
         gpus = data.get("gpus") if isinstance(data, dict) else data
         if isinstance(gpus, list):
-            return {"ok": True, "gpus": gpus, "error": "", "source": "http-agent"}
+            return {"ok": True, "gpus": gpus, "error": "", "source": "http-agent",
+                    "host": (data.get("host") or {}) if isinstance(data, dict) else {}}
     except Exception:
         pass
 
@@ -1703,6 +1751,7 @@ def cluster_status():
             "ok": res["ok"],
             "error": res["error"],
             "gpus": res["gpus"],
+            "host": res.get("host") or {},
         })
     return nodes
 

@@ -6,8 +6,31 @@ Run on each worker node:
 """
 import argparse
 import json
+import os
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def get_host():
+    """Host RAM/swap/load snapshot for the dashboard's per-node bars."""
+    try:
+        mem = {}
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    mem[parts[0].rstrip(":")] = int(parts[1])  # KiB
+        load1 = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
+        return {
+            "ram_total_mb": mem.get("MemTotal", 0) // 1024,
+            "ram_avail_mb": mem.get("MemAvailable", 0) // 1024,
+            "swap_total_mb": mem.get("SwapTotal", 0) // 1024,
+            "swap_used_mb": (mem.get("SwapTotal", 0) - mem.get("SwapFree", 0)) // 1024,
+            "load1": round(load1, 2),
+            "cpus": os.cpu_count() or 0,
+        }
+    except Exception:
+        return {}
 
 
 def get_gpus():
@@ -59,7 +82,9 @@ def get_gpus():
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/api/gpu", "/gpu", "/"):
-            body = json.dumps(get_gpus()).encode("utf-8")
+            payload = get_gpus()
+            payload["host"] = get_host()
+            body = json.dumps(payload).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
