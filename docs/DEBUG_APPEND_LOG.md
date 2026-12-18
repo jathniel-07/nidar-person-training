@@ -83,3 +83,10 @@ and `~/Documents/DEBUG_APPEND_LOG.md` (regenerate copies after updates).
 - Guardian remains OFF (user instruction); master validator + dashboard live.
 - Next: solo epoch-1 verdict (~30 min incl. merge/eval). DDP ERR-10 remains
   open — per-rank faulthandler capture at the stall is the missing evidence.
+
+## 2026-12-18 — solo batch32 OOM warnings → batch16 relaunch
+
+- Solo batch32 epoch1: transient CUDA alloc failures (1.5GB/5.1GB spikes,
+  assigner fallback warnings) but survived into validation.
+- User-approved: relaunched solo at batch16 (proven memory envelope from
+  the DDP epoch-1 pass). KD guard + workers=0 + spawn method unchanged.
