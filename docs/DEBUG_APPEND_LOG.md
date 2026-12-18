@@ -90,3 +90,21 @@ and `~/Documents/DEBUG_APPEND_LOG.md` (regenerate copies after updates).
   assigner fallback warnings) but survived into validation.
 - User-approved: relaunched solo at batch16 (proven memory envelope from
   the DDP epoch-1 pass). KD guard + workers=0 + spawn method unchanged.
+
+## 2026-12-18 — solo batch32/16 allocator warnings → batch8
+
+- Solo batch32: repeated CUDACachingAllocator failures (1.3-5.1GB spikes),
+  assigner fallbacks; survived epoch 1 validation via internal retries.
+- Solo batch16: 32 alloc-failure warnings in epoch 1, KD guard fired once
+  (12:09) disabling KD; GPU at 11.5/12.4GB - too close to ceiling.
+- Relaunched solo at batch8 + max_split_size_mb:256 (fragmentation control).
+  Epoch-1 checkpoint from the KD-guard DDP attempt remains the preserved
+  baseline snapshot.
+
+## 2026-12-18 — Jetson Nano optimized variant added
+
+- jetson_nano/train_nano.py: on-device training (batch2, 640² square, AMP FP16,
+  benchmark/TF32/channels_last off, KD off on-device w/ prebuilt distill labels,
+  workers2 persistent spawn, val in-process). --print-config smoke-tested.
+- jetson_nano/bench_nano.py: FPS + peak-memory harness for pt/onnx/engine.
+- jetson_nano/README.md: constraints rationale, workstation->Nano TensorRT path.

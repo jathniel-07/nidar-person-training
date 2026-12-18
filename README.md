@@ -282,6 +282,14 @@ checkpoint, evaluates it on the host GPU (P/R/mAP50/mAP50-95), tracks the best
 epoch, and applies the overfit guard — all surfaced in the dashboard's
 "Master Validation & Overfit Guard" panel.
 
+## Jetson Nano (Maxwell, 4 GB) deployment
+
+A Nano-optimized variant lives in [`jetson_nano/`](jetson_nano/): on-device
+training config (batch 2 · 640² · AMP FP16 · KD via prebuilt distill labels),
+TensorRT FP16 export path, and a benchmark harness. See
+[`jetson_nano/README.md`](jetson_nano/README.md). The teacher never runs on
+Nano — the student is the deployment model there, as designed.
+
 ## Documentation
 
 - **[Setup & pipeline handbook](docs/PIPELINE_AND_SETUP.md)** — deep-dive: architecture, stage-by-stage flow, distributed-training mechanics, fresh-machine setup, operations.
