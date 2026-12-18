@@ -71,3 +71,15 @@ and `~/Documents/DEBUG_APPEND_LOG.md` (regenerate copies after updates).
   ~/Documents/DEBUG_EXPLAINED.docx on this laptop (verified md5-identical).
 - DEBUG_APPEND_LOG.md started: append an entry every debugging session.
 - GitHub sync: this commit (docs + generator).
+
+## 2026-12-18 — DDP suspended, solo fallback running
+
+- w2-load-shed DDP attempt crashed at epoch-1 end again (dump signature
+  unchanged: lagging rank silent >600s, peer timeout). All DDP config
+  variations tried to date crash at this transition; solo is now primary.
+- Solo on worker1: batch32, epochs120 (compressed), workers=0 in-process,
+  spawn method, val workers=0 patch, KD on (OOM-guarded), local distill
+  copy reused, validation ON (single-rank safe).
+- Guardian remains OFF (user instruction); master validator + dashboard live.
+- Next: solo epoch-1 verdict (~30 min incl. merge/eval). DDP ERR-10 remains
+  open — per-rank faulthandler capture at the stall is the missing evidence.

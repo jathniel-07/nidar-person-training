@@ -5,7 +5,17 @@ the master), so it must NOT rebuild the merged dataset / SAHI patches: that woul
 delete and rewrite ~40k files on the shared disk while rank 0 is using them.
 Instead it reuses the dataset files produced by rank 0 and joins the DDP run.
 """
+import multiprocessing as _mp
 import os
+
+# spawn start-method is OPT-IN (USE_SPAWN_METHOD=1): the only config proven to
+# pass epoch 1 (KD-guard attempt) used the forkserver default. A/B attempts
+# with spawn set crashed identically at the epoch transition (ERR-10).
+if os.environ.get("USE_SPAWN_METHOD") == "1":
+    try:
+        _mp.set_start_method("spawn", force=True)
+    except RuntimeError:
+        pass
 
 import advance_training as at
 
@@ -18,6 +28,12 @@ if os.environ.get("STUDENT_BATCH_OVERRIDE"):
 if os.environ.get("KD_TEACHER_CHUNK_OVERRIDE"):
     at.KD_TEACHER_CHUNK = int(os.environ["KD_TEACHER_CHUNK_OVERRIDE"])
     print(f"[worker] KD_TEACHER_CHUNK overridden -> {at.KD_TEACHER_CHUNK}")
+if os.environ.get("KD_EVERY_OVERRIDE"):
+    # Per-rank KD cadence is SAFE to differ: KD forwards are local compute with
+    # no collectives, so counts stay aligned (used to shed load on worker2,
+    # the repeat OOM victim - see ERROR_LOG ERR-10).
+    at.KD_EVERY_N_BATCHES = int(os.environ["KD_EVERY_OVERRIDE"])
+    print(f"[worker] KD_EVERY_N_BATCHES overridden -> {at.KD_EVERY_N_BATCHES}")
 if os.environ.get("DISABLE_KD"):
     at.ENABLE_ONLINE_KD = False
     print("[worker] ONLINE KD DISABLED (epoch-end desync bisect)")
@@ -104,7 +120,9 @@ try:
     import faulthandler
     import signal
 
-    faulthandler.register(signal.SIGUSR1)
+    _fh_rank = os.environ.get("RANK", "x")
+    _fh_file = open(f"/tmp/fh_rank{_fh_rank}.log", "a")
+    faulthandler.register(signal.SIGUSR1, file=_fh_file)
 except Exception:
     pass
 
@@ -203,15 +221,16 @@ if int(os.environ.get("RANK", "0")) != 0:
     at.DATASET_CACHE = "off"
     print("[worker] cache mode: disk streaming (cache=False)")
 
-    # RTX 4070 node: 4 student workers (8 + validation spawn OOM-killed rank 1 at
-    # epoch-1 val on this 14 GB node - train workers stay resident during val;
-    # 6 still left worker2 at 604 MiB available). Rank 0 mirrors this below.
+    # RTX 4070 node: 0 student workers (in-process loading). Every worker-based
+    # configuration (forkserver/spawn, 0-8 workers, persistent or not) stalls
+    # one rank >600s in the epoch tail dataloader (ERR-10). workers=0 removes
+    # the entire worker-death/starvation class; decode cost is overlapped by
+    # prefetch=0 simplicity and local NVMe reads at batch 16/rank.
     at.TEACHER_WORKERS = 8
-    at.STUDENT_WORKERS = 4
+    at.STUDENT_WORKERS = 0
 
 if int(os.environ.get("RANK", "0")) == 0:
-    # Match rank 1's worker count: val-spawn headroom matters on both 14 GB nodes.
-    at.STUDENT_WORKERS = 4
+    at.STUDENT_WORKERS = 0
 
 import cluster_launch
 
