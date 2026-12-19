@@ -1260,7 +1260,7 @@ _EXPORT_DONE_RE = re.compile(r"NCNN model exported to:")
 
 def _current_run_segment(clean):
     """Log slice since the last cluster relaunch banner (ignores previous runs' markers)."""
-    marks = list(re.finditer(r"===== (?:TWO-4070|SOLO)\b", clean))
+    marks = list(re.finditer(r"===== (?:TWO-4070|SOLO(?:-MIN|-OPT)?)\b", clean))
     return clean[marks[-1].start():] if marks else clean
 
 
