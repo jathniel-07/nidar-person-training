@@ -108,3 +108,17 @@ and `~/Documents/DEBUG_APPEND_LOG.md` (regenerate copies after updates).
   workers2 persistent spawn, val in-process). --print-config smoke-tested.
 - jetson_nano/bench_nano.py: FPS + peak-memory harness for pt/onnx/engine.
 - jetson_nano/README.md: constraints rationale, workstation->Nano TensorRT path.
+
+## 2026-12-19 — worker1 promoted-ready + background orchestrator
+
+- w1 DHCP lease churned .3 -> .192; master laptop's enp63s0 link dropped
+  (GUI/ssh silence). Worker1 enp2s0 was DHCP-auto (NM stripped the manual
+  10.42.1.1/24) -> set static manual in NM (persisted).
+- Worker2 ARP-dead (link up, OS silent) - physical power check needed;
+  background orchestrator (guardian/w1_master_setup.log) polls it via w1
+  and auto-recovers (venv/route/mount/safe-max) when it answers.
+- Worker1 set up as master-ready: dashboard on :8766 (0.0.0.0, port-guard
+  script ~/start_dashboard_w1.sh, venv python), env in ~/nidar_master_cfg.
+- Solo-min died once on merge rmtree race over sshfs (Directory not empty);
+  relaunched clean. Orchestrator promotes w1 + starts pair ONLY if solo
+  dies (2-strike) AND w2 is recovered; otherwise relaunches solo.
