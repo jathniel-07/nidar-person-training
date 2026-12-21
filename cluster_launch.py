@@ -1,12 +1,12 @@
-"""Cluster launcher wrapper around advance_training.py (2-node GPU cluster).
+"""Cluster launcher wrapper around advance_training.py (3-node GPU cluster).
 
-For local rank 0 (master): RANK=0 WORLD_SIZE=2 LOCAL_RANK=0 MASTER_ADDR=<local_ip> MASTER_PORT=<port>
-For remote rank 1:        RANK=1 WORLD_SIZE=2 LOCAL_RANK=0 MASTER_ADDR=<local_ip> MASTER_PORT=<port>
+For rank 0 (master): RANK=0 WORLD_SIZE=3 LOCAL_RANK=0 MASTER_ADDR=<rank0-ip> MASTER_PORT=<port>
+For ranks 1/2:      RANK=1|2 WORLD_SIZE=3 LOCAL_RANK=0 MASTER_ADDR=<rank0-ip> MASTER_PORT=<port>
 
-Forces the Ultralytics BaseTrainer into cross-process DDP (world_size=2) so gradients are
-aggregated between the two laptops over NCCL (TCPStore rendezvous on MASTER_ADDR:MASTER_PORT).
+Forces the Ultralytics BaseTrainer into cross-process DDP (world_size=3) so gradients are
+aggregated across the three GPUs over NCCL (TCPStore rendezvous on MASTER_ADDR:MASTER_PORT).
 
-Also starts a lightweight local web dashboard for observing training metrics.
+Also starts a lightweight local web dashboard for observing training metrics (rank 0 only).
 """
 
 import os
@@ -14,21 +14,20 @@ import re
 import threading
 
 
-def _apply_ddp_no_sync_patch() -> None:
-    if os.environ.get("CLUSTER_DISABLE_NO_SYNC_PATCH", "").strip().lower() not in ("", "0", "false", "no"):
-        print("[Patch] no_sync patch DISABLED via CLUSTER_DISABLE_NO_SYNC_PATCH (epoch-end desync bisect)")
-        return
-    """Make Ultralytics DDP skip gradient all-reduce on gradient-accumulation micro-batches.
+_PATCH_DONE = False
 
-    Ultralytics' trainer calls ``loss.backward()`` on every micro-batch, so PyTorch DDP
-    all-reduces the full gradient (228 MB for YOLO11x) over the 1 GbE link every step even
-    though the optimizer only steps every ``accumulate`` micro-batches. That saturates the
-    link (~100 MB/s) and throttles training. Toggling ``require_*_sync`` off except on the
-    optimizer-step micro-batch (exactly what ``DDP.no_sync()`` does) is mathematically
-    equivalent -- accumulated local gradients are averaged once at the optimizer step instead
-    of being averaged then summed -- but removes ~accumulate x redundant all-reduces.
-    Idempotent; patches the installed ultralytics trainer.py in place (backup kept alongside).
-    """
+
+def _apply_ddp_no_sync_patch() -> None:
+    global _PATCH_DONE
+    # Idempotent: worker_launch calls this at import time (before ultralytics is
+    # imported); cluster_launch.main() and spawned DataLoader children inherit
+    # the env marker and skip the second call.
+    if _PATCH_DONE or os.environ.get("_NIDAR_TRAINER_PATCH_DONE") == "1":
+        _PATCH_DONE = True
+        return
+    _PATCH_DONE = True
+    os.environ["_NIDAR_TRAINER_PATCH_DONE"] = "1"
+    _disabled = os.environ.get("CLUSTER_DISABLE_NO_SYNC_PATCH", "").strip().lower() not in ("", "0", "false", "no")
     try:
         from importlib.machinery import PathFinder
 
@@ -46,8 +45,21 @@ def _apply_ddp_no_sync_patch() -> None:
             print("[Patch] ultralytics engine/trainer.py not found, skipping no_sync patch")
             return
         src = open(trainer_py, encoding="utf-8").read()
+        if _disabled:
+            # The env var only skips APPLYING the patch - an earlier launch may have
+            # already written it into trainer.py. Restore the pristine backup so
+            # CLUSTER_DISABLE_NO_SYNC_PATCH=1 really means "no conditional all-reduce".
+            # The other two patches below are still applied.
+            backup = trainer_py + ".bak-cluster"
+            if "_cluster_no_sync_patch" in src and os.path.exists(backup):
+                open(trainer_py, "w", encoding="utf-8").write(open(backup, encoding="utf-8").read())
+                src = open(trainer_py, encoding="utf-8").read()
+                print(f"[Patch] no_sync patch DISABLED via CLUSTER_DISABLE_NO_SYNC_PATCH - "
+                      f"restored pristine trainer.py from {backup}")
+            else:
+                print("[Patch] no_sync patch DISABLED via CLUSTER_DISABLE_NO_SYNC_PATCH (epoch-end desync bisect)")
         changed = False
-        if "_cluster_no_sync_patch" not in src:
+        if not _disabled and "_cluster_no_sync_patch" not in src:
             pattern = re.compile(r"^([ ]*)self\.scaler\.scale\(self\.loss\)\.backward\(\)[ ]*$", re.M)
             matches = list(pattern.finditer(src))
             if len(matches) != 1:
@@ -67,6 +79,20 @@ def _apply_ddp_no_sync_patch() -> None:
                 print("[Patch] Applied DDP no_sync patch")
         else:
             print(f"[Patch] DDP no_sync patch already applied: {trainer_py}")
+        # _cluster_unused_params_patch: find_unused_parameters=True makes the DDP
+        # reducer do per-parameter bookkeeping whose collective pattern depends on
+        # the autograd graph of each rank (e.g. when the KD path is skipped or
+        # disabled on one rank only). A detector uses every parameter in the
+        # forward/GT-loss path, so False is safe and keeps the collective sequence
+        # identical across ranks.
+        if "_cluster_unused_params_patch" not in src:
+            needle = "find_unused_parameters=not bool(self.args.compile),"
+            if src.count(needle) == 1:
+                src = src.replace(needle, "find_unused_parameters=False,  # _cluster_unused_params_patch", 1)
+                changed = True
+                print("[Patch] Applied find_unused_parameters=False patch")
+            else:
+                print(f"[Patch] expected 1 find_unused_parameters site, found {src.count(needle)}; skipping")
         # Allow compile=True to be overridden on resume (Ultralytics' allowed set omits it).
         if "_cluster_resume_compile_patch" not in src:
             needle = '"channels_last",'
@@ -76,6 +102,15 @@ def _apply_ddp_no_sync_patch() -> None:
                 print("[Patch] Applied resume-compile patch")
             else:
                 print(f"[Patch] expected 1 channels_last entry in trainer.py, found {src.count(needle)}; skipping resume-compile patch")
+        # Both DDP ranks construct the trainer at once; the exists()+unlink() pair on
+        # results.csv races (loser raises FileNotFoundError and kills its rank).
+        if "_cluster_csv_unlink_patch" not in src:
+            if src.count("self.csv.unlink()") == 1:
+                src = src.replace("self.csv.unlink()", "self.csv.unlink(missing_ok=True)  # _cluster_csv_unlink_patch", 1)
+                changed = True
+                print("[Patch] Applied csv-unlink race patch")
+            else:
+                print(f"[Patch] expected 1 csv.unlink site, found {src.count('self.csv.unlink()')}; skipping csv-unlink patch")
         if changed:
             backup = trainer_py + ".bak-cluster"
             if not os.path.exists(backup):
@@ -86,10 +121,24 @@ def _apply_ddp_no_sync_patch() -> None:
         print(f"[Patch] WARNING: could not apply DDP no_sync patch: {e}")
 
 
+def _port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.4) -> bool:
+    """Return True if something is already accepting TCP connections on port."""
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def _start_dashboard() -> None:
     """Start the training dashboard in a background daemon thread (master only)."""
-    host = os.environ.get("DASHBOARD_HOST", "127.0.0.1")
-    port = int(os.environ.get("DASHBOARD_PORT", "8765"))
+    host = os.environ.get("DASHBOARD_HOST", "0.0.0.0")
+    port = int(os.environ.get("DASHBOARD_PORT", "8766"))
+    if _port_listening(port):
+        print(f"[Dashboard] port {port} already listening - reusing existing dashboard "
+              f"(expected at http://{host}:{port})")
+        return
     try:
         from training_dashboard import serve
     except Exception as e:
@@ -101,9 +150,15 @@ def _start_dashboard() -> None:
     print(f"[Dashboard] GUI available at http://{host}:{port} (auto-refreshes every 5s)")
 
 
-def main() -> None:
-    # Must run before ultralytics.engine.trainer is imported (it patches trainer.py on disk).
-    _apply_ddp_no_sync_patch()
+_TRAINER_PATCHED = False
+
+
+def _apply_trainer_patches() -> None:
+    """Install BaseTrainer._do_train/_setup_ddp patches (idempotent, main() + tests)."""
+    global _TRAINER_PATCHED
+    if _TRAINER_PATCHED:
+        return
+    _TRAINER_PATCHED = True
 
     # Tensor-core friendly defaults for the Ampere/Blackwell laptop GPUs: TF32 matmuls and
     # cuDNN autotuning for the fixed 1280px training shapes (seed/data order stay fixed).
@@ -112,6 +167,8 @@ def main() -> None:
 
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+        # benchmark restored ON: the only epoch-1 pass (KD-guard attempt) ran
+        # with benchmark=True; the benchmark-off bisect crashed identically.
         torch.backends.cudnn.benchmark = True
         # Let this process use the whole GPU (allocator sizing/fragmentation is handled via
         # PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:256 in the launch environment).
@@ -125,8 +182,9 @@ def main() -> None:
     _orig_do_train = BaseTrainer._do_train
 
     def _do_train(self):
-        # Force DDP across the cluster (2 processes: local laptop + remote laptop).
-        self.world_size = 2
+        # Force DDP across the cluster by default; CLUSTER_WORLD_SIZE=1 enables a
+        # single-node (solo) run when the peer node is unavailable.
+        self.world_size = max(1, int(os.environ.get("CLUSTER_WORLD_SIZE", "2")))
         if not isinstance(self.args.device, str):
             self.args.device = str(self.args.device)
         # Ultralytics splits the batch across ranks (batch // world_size). With batch=1 that
@@ -164,6 +222,71 @@ def main() -> None:
                 print("[Patch] _setup_ddp: reusing the existing default process group")
 
     BaseTrainer._setup_ddp = _setup_ddp
+
+    # Final evaluation: Ultralytics' rank 0 strips the optimizer from last.pt/best.pt
+    # in place while every rank then validates best.pt. In a single node the
+    # torch_distributed_zero_first() barrier is a GPU-stream collective: the worker
+    # CPUs do not block on it, and on this cluster best.pt is on the master's disk
+    # read by the workers over sshfs. Workers therefore opened best.pt mid-rewrite
+    # and died with "PytorchStreamReader failed reading zip archive". Do the strip
+    # atomically on rank 0 (temp file + os.replace), publish an error status with
+    # one object broadcast (CPU-blocking on receivers), then let every rank validate
+    # the finished checkpoint exactly like the stock final_eval().
+    _orig_final_eval = BaseTrainer.final_eval
+
+    def _final_eval(self):
+        import torch.distributed as dist
+
+        synced = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        if not synced:
+            return _orig_final_eval(self)
+
+        from ultralytics.utils import LOGGER
+        from ultralytics.utils.torch_utils import strip_optimizer
+
+        status = [None]
+        if dist.get_rank() == 0:
+            def _atomic_strip(path, updates=None):
+                tmp = path.with_name(path.name + f".stripping.{os.getpid()}.tmp")
+                try:
+                    ckpt = strip_optimizer(path, s=str(tmp), updates=updates)
+                    os.replace(tmp, path)
+                    return ckpt
+                finally:
+                    if tmp.exists():
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
+
+            try:
+                ckpt = _atomic_strip(self.last) if self.last.exists() else {}
+                if self.best.exists():
+                    _atomic_strip(self.best, updates={"train_results": ckpt.get("train_results")})
+            except Exception as e:
+                status[0] = f"{type(e).__name__}: {e}"
+        dist.broadcast_object_list(status, src=0)
+        if status[0]:
+            raise RuntimeError(f"[Patch] final_eval rank 0 failed: {status[0]}")
+
+        model = self.best if self.best.exists() else None
+        if model:
+            LOGGER.info(f"\nValidating {model}...")
+            self.validator.args.plots = self.args.plots
+            self.validator.args.compile = False  # disable final val compile as too slow
+            self.metrics = self.validator(model=model)
+            self.metrics.pop("fitness", None)
+            self.epoch += 1
+            self.run_callbacks("on_fit_epoch_end")
+            self.epoch -= 1
+
+    BaseTrainer.final_eval = _final_eval
+
+
+def main() -> None:
+    # Must run before ultralytics.engine.trainer is imported (it patches trainer.py on disk).
+    _apply_ddp_no_sync_patch()
+    _apply_trainer_patches()
 
     # Start GUI dashboard on the master node (rank 0) only.
     rank = int(os.environ.get("RANK", "0"))

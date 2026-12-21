@@ -1,0 +1,20 @@
+[Unit]
+Description=NIDAR GPU stats agent (:8767 for the dashboard)
+After=network-online.target
+Wants=network-online.target
+# User unit: install as ~/.config/systemd/user/nidar-gpu-agent.service
+#   systemctl --user daemon-reload && systemctl --user enable --now nidar-gpu-agent.service
+#   loginctl enable-linger "$USER"   (so it survives logout/reboot)
+
+[Service]
+Type=simple
+# Edit User paths for this node (template default matches the dataset host):
+Environment=GPU_AGENT_HOST=0.0.0.0
+Environment=GPU_AGENT_PORT=8767
+WorkingDirectory=/home/youruser/nidar_project
+ExecStart=/home/youruser/NIDAR/bin/python -u /home/youruser/nidar_project/gpu_agent.py --host 0.0.0.0 --port 8767
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

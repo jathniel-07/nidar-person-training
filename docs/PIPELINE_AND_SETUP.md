@@ -25,7 +25,7 @@ datacenter GPU's power. The strategy used here is **teacher–student distillati
 Everything — dataset merging, teacher training, pseudo-labelling, student
 training, evaluation, export, the live dashboard, and an autonomous monitoring
 agent — is orchestrated by one script, `advance_training.py`, launched as a
-**2-node distributed job** across two RTX 4070 workstations.
+**3-node distributed job** across three RTX 4070 workstations (master + 2 workers).
 
 ## 2. Hardware topology and component roles
 
@@ -52,9 +52,9 @@ agent — is orchestrated by one script, `advance_training.py`, launched as a
 
 | Node | Role | Why it's shaped this way |
 |---|---|---|
-| **Master laptop** | Dataset host over sshfs; dashboard; offline validation; guardian | Training files live in exactly one place — no sync drift between workers. Its GPU is otherwise idle, so it doubles as the validation machine. |
-| **Worker1 (rank 0)** | DDP rank 0; hosts the rendezvous (TCPStore `:29500`) | Rank 0 must come up first; rank 1 waits for it. |
-| **Worker2 (rank 1)** | DDP rank 1 | Mirrors rank 0's shard of every batch. |
+| **Master (rank 0)** | Dataset host over sshfs; rank 0; dashboard; optional master-side validation/guardian | Training files live in exactly one place — no sync drift between nodes. Hosts the TCPStore rendezvous. |
+| **Worker1 (rank 1)** | DDP rank 1 | Trains on its shard of each batch; reads code/data via sshfs and local distill copy. |
+| **Worker2 (rank 2)** | DDP rank 2 | Same role as worker1 on the second subnet. |
 
 **Same-path rule:** both workers mount the master's project directory at the
 *identical absolute path* (e.g. `/home/<user>/nidar-person-training`) via sshfs.
@@ -199,15 +199,17 @@ This is the stage that produces the deployable model. Three ideas combine:
    KD runs every 2nd batch (teacher forward is the expensive part), in
    micro-chunks of 2–8 with automatic halving on OOM.
 
-- **Config (reference):** 200 epochs, SGD lr 0.01 cosine, global batch **32
-  (16/rank)**, `nbs=64`, patience 50, mosaic until the final 20 epochs.
+- **Config (reference):** 200 epochs, SGD lr 0.01 cosine, global batch **16
+  (split across 3 ranks, ~5/rank in the current config)**, `nbs=64`, patience 50, mosaic until the final 20 epochs.
   An **overfit guard** watches train-vs-val loss slopes (window 4, armed from
   epoch 30) and stops training early if train falls while val rises past the
-  best-mAP epoch — see §6 for where this lives while validation is external.
+  best-mAP epoch. Master-side `guardian/master_validator.py` can also evaluate
+  saved checkpoints on the master's idle GPU.
 - **Data:** the distill set from Stage 4, read from each worker's **local NVMe
-  copy** (see the local-copy rule in §2). Validation during training is
-  currently **disabled** as a workaround for ERR-10 (epoch-end collective
-  desync); the master node evaluates every epoch checkpoint instead (§6).
+  copy** (see the local-copy rule in §2). In-training validation is enabled
+  (`CLUSTER_ALL_RANK_VAL=1`) with epoch barriers (`CLUSTER_EPOCH_BARRIER=1`);
+  rank-0 standalone validation/export uses a single-rank forced path and
+  broadcast handshakes (ERR-10/17 resolved, 21 Dec 2026).
 
 ### Stage 6 — Rectangular fine-tune (optional, kept only if better)
 
@@ -225,11 +227,11 @@ earlier checkpoint is kept. Skipped automatically if the overfit guard fired.
   robot-side code imports exact training-time constants instead of duplicating
   magic numbers.
 
-## 5. How the 2-node distributed training actually works
+## 5. How the 3-node distributed training actually works
 
-**Ranks and the rendezvous.** Each worker runs one process = one DDP *rank*.
-Rank 0 starts a TCPStore on `MASTER_ADDR:MASTER_PORT`; rank 1 connects to it.
-Both then call `init_process_group(backend="nccl", rank=…, world_size=2)`.
+**Ranks and the rendezvous.** Each node runs one process = one DDP *rank*.
+Rank 0 (master) starts a TCPStore on `MASTER_ADDR:MASTER_PORT`; ranks 1/2 connect to it.
+All three then call `init_process_group(backend="nccl", rank=…, world_size=3)`.
 Every `train()` call after the first reuses that process group (PyTorch forbids
 re-initializing it; `cluster_launch.py` patches Ultralytics to make repeat
 inits no-ops — ERR-06).
@@ -249,22 +251,19 @@ optimizer step. Two optimizations matter on a 1 GbE interconnect:
   mathematically identical to averaging-then-summing every micro-batch (up to
   floating-point association), because accumulation is linear.
 
-**The epoch-end transition (ERR-10, still open).** At each epoch boundary,
-`validate()` first broadcasts every EMA buffer from rank 0 (~290 small
-broadcasts), then both ranks gather validation statistics. Every student
-attempt so far has desynced exactly there: one rank stalls >600 s in its
-train-loop tail (no collectives enqueued) while its peer waits in a collective.
-Current workaround: skip in-training validation entirely (Stage 5 above) and
-validate on the master (§6). The teacher stage never hit this — it validates
-standalone *before* any training loop exists in the process, a different code
-path that works reliably.
+**The epoch-end transition (ERR-10, resolved 2026-12-21).** Earlier epoch-tail
+failures were traced to KD aligner OOM and to `final_eval()` stripping shared
+`best.pt`/`last.pt` on rank 0 while followers read it over sshfs. The cluster
+now uses a DDP-safe `final_eval` (atomic temp+replace, then
+`broadcast_object_list` status), file-based rank sync reports, optional epoch
+barriers, and Ultralytics file-hash parity checks in preflight. All-rank
+validation (`CLUSTER_ALL_RANK_VAL=1`) is enabled and was verified by the 3-rank
+smoke (identical sync reports, validation finished on all ranks, `ALL_OK`).
 
-**Why validation sits on the master for now.** The master laptop's RTX 5050 is
-idle while the workers train. Each epoch checkpoint is copied to the master,
-evaluated there at deployment size, and the best epoch is tracked — the same
-information the in-training validator would produce, with zero interference
-with the DDP ranks. The overfit guard logic (window-4 train/val slopes) runs
-on that same data stream and alerts (or, only if explicitly enabled, stops).
+**Rank-0-only standalone validation/export.** Standalone `safe_val()` and
+`export_detector()` run the heavy work on rank 0, force Ultralytics globals to
+single-rank mode, and broadcast compact metrics/errors so followers do not race
+or deadlock on shared files.
 
 ## 6. Companion services
 
@@ -307,9 +306,9 @@ committed.
 ## 8. Setup from scratch
 
 ### Hardware & OS
-- 2× NVIDIA workstations (reference: RTX 4070 12 GB, 14 GB RAM, Ubuntu) on a
-  common LAN, ideally a dedicated interconnect NIC between them; 1× host
-  machine serving the project over sshfs (can be a laptop, as here).
+- 3× NVIDIA workstations (reference: RTX 4070 12 GB, 14 GB RAM, Ubuntu) on a
+  common LAN (master bridges two subnets in the current setup); 1 node also
+  serves the project over sshfs and hosts the dashboard.
 - Enable passwordless sudo for your user on all nodes (the guardian and
   installers use it), and SSH key auth between all pairs (password auth via
   `sshpass` is supported for lab convenience).
@@ -333,7 +332,7 @@ MASTER_HOST=<host-ip> MASTER_USER=<user> LOCAL_MNT="$HOME/nidar-person-training"
   ./scripts/mount_master.sh
 ```
 If workers sit on a routed subnet behind worker1, add a host route first
-(`192.168.1.10/32 via <gateway> dev <iface>` — see `scripts/systemd/` to persist).
+(`10.42.0.1/32 via <gateway> dev <iface>` — see `scripts/systemd/` to persist).
 
 ### First distill build → local copies
 The first pipeline run builds `datasets/distill/` on the host (~28 min

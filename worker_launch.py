@@ -8,6 +8,13 @@ Instead it reuses the dataset files produced by rank 0 and joins the DDP run.
 import multiprocessing as _mp
 import os
 
+# Patch ultralytics/engine/trainer.py BEFORE any ultralytics module is imported.
+# This module imports ultralytics.data.build / engine.trainer for its own patches
+# below, so the patch must run at import time (not only in cluster_launch.main()).
+import cluster_launch as _cluster_launch
+
+_cluster_launch._apply_ddp_no_sync_patch()
+
 # spawn start-method is OPT-IN (USE_SPAWN_METHOD=1): the only config proven to
 # pass epoch 1 (KD-guard attempt) used the forkserver default. A/B attempts
 # with spawn set crashed identically at the epoch transition (ERR-10).
@@ -29,14 +36,69 @@ if os.environ.get("KD_TEACHER_CHUNK_OVERRIDE"):
     at.KD_TEACHER_CHUNK = int(os.environ["KD_TEACHER_CHUNK_OVERRIDE"])
     print(f"[worker] KD_TEACHER_CHUNK overridden -> {at.KD_TEACHER_CHUNK}")
 if os.environ.get("KD_EVERY_OVERRIDE"):
-    # Per-rank KD cadence is SAFE to differ: KD forwards are local compute with
-    # no collectives, so counts stay aligned (used to shed load on worker2,
-    # the repeat OOM victim - see ERROR_LOG ERR-10).
+    # KD cadence is part of the DDP config-symmetry payload and must be identical
+    # on every rank (see _assert_cluster_config_symmetry in advance_training.py).
     at.KD_EVERY_N_BATCHES = int(os.environ["KD_EVERY_OVERRIDE"])
     print(f"[worker] KD_EVERY_N_BATCHES overridden -> {at.KD_EVERY_N_BATCHES}")
 if os.environ.get("DISABLE_KD"):
     at.ENABLE_ONLINE_KD = False
     print("[worker] ONLINE KD DISABLED (epoch-end desync bisect)")
+
+# --- File-based per-epoch rank report (cannot deadlock) ------------------------
+# Every rank writes its train-loader numbers at epoch start and at epoch end
+# (dataset images, images per epoch, batches, optimizer steps done) to
+# output/sync/epoch<N>_rank<R>_<phase>.json and reads the other ranks' files with
+# a timeout. No collective is used, so a rank that is ahead/behind can never
+# deadlock this check - it just reports (or waits at most 120 s for a missing rank).
+_SYNC_DIR = at.DATA_DIR.parent / "output" / "sync"
+_RANK = int(os.environ.get("RANK", "0"))
+_WORLD = int(os.environ.get("WORLD_SIZE", "1"))
+_EPOCH_NO = {"n": 0}
+_STEP_COUNT = {"n": 0}
+
+
+def _report_epoch(phase, dataset_len, sampler_len, batches, steps=None):
+    epoch = _EPOCH_NO["n"]
+    try:
+        import json
+        import socket
+        import time
+
+        _SYNC_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {"rank": _RANK, "epoch": epoch, "phase": phase, "dataset": dataset_len,
+                   "sampler": sampler_len, "batches": batches, "steps": steps,
+                   "host": socket.gethostname(), "time": time.time()}
+        (_SYNC_DIR / f"epoch{epoch}_rank{_RANK}_{phase}.json").write_text(json.dumps(payload))
+        # Wait long enough for a slower rank (first-batch compile / cold page
+        # cache) to finish the same epoch; we break as soon as all ranks report.
+        deadline = time.time() + 120
+        entries = []
+        while time.time() < deadline:
+            entries = []
+            for p in _SYNC_DIR.glob(f"epoch{epoch}_rank*_{phase}.json"):
+                try:
+                    entries.append(json.loads(p.read_text()))
+                except Exception:
+                    pass
+            if len({e.get("rank") for e in entries}) >= _WORLD:
+                break
+            time.sleep(2)
+        entries.sort(key=lambda e: e.get("rank", 0))
+        for e in entries:
+            print(f"[sync] epoch {epoch} {phase} rank {e.get('rank')} ({e.get('host')}): "
+                  f"dataset={e.get('dataset')} images/epoch={e.get('sampler')} "
+                  f"batches={e.get('batches')} opt_steps={e.get('steps')}", flush=True)
+        if len(entries) < _WORLD:
+            print(f"[sync] epoch {epoch} {phase}: WARNING only {len(entries)}/{_WORLD} ranks reported", flush=True)
+        elif len({(e.get("sampler"), e.get("batches"), e.get("steps")) for e in entries}) > 1:
+            print(f"[sync] epoch {epoch} {phase}: WARNING ranks DISAGREE - epoch-tail deadlock risk", flush=True)
+        else:
+            print(f"[sync] epoch {epoch} {phase}: all {len(entries)} ranks agree "
+                  f"({entries[0].get('sampler')} images, {entries[0].get('batches')} batches, "
+                  f"{entries[0].get('steps')} opt steps)", flush=True)
+    except Exception as e:
+        print(f"[sync] epoch report failed: {e}", flush=True)
+
 
 # Persistent dataloader workers (ERR-10): with persistent_workers=False the val
 # loader workers are forkserver-spawned at the END of epoch 1 (first validate()),
@@ -50,12 +112,72 @@ try:
 
     class _PersistentIDL(_OrigIDL):
         def __init__(self, *a, **k):
+            # The train loader is the one with torch's DistributedSampler; the val
+            # loader uses ContiguousDistributedSampler. InfiniteDataLoader wraps the
+            # sampler in _RepeatSampler, so unwrap before checking the type.
+            _sampler = k.get("sampler")
+            _inner = getattr(_sampler, "sampler", _sampler)
+            self._cluster_is_train = type(_inner).__name__ == "DistributedSampler"
             if k.get("num_workers", 0) and "persistent_workers" not in k:
                 k["persistent_workers"] = True
             super().__init__(*a, **k)
+            self._cluster_len = None
+            if getattr(self, "_cluster_is_train", False):
+                self._cluster_align_len()
+
+        def _cluster_align_len(self):
+            # [C1] Every rank must iterate the same number of batches per epoch or
+            # the epoch tail desyncs into mismatched NCCL collectives. Cache the
+            # global MIN batch count (taken once at loader construction, a point
+            # all ranks reach in the same order) and use it in both __len__ and
+            # InfiniteDataLoader.__iter__.
+            try:
+                import torch
+                import torch.distributed as _dist
+                if not (_dist.is_available() and _dist.is_initialized()):
+                    return
+                world = _dist.get_world_size()
+                if world <= 1:
+                    return
+                raw = int(_OrigIDL.__len__(self))
+                if _dist.get_backend() == "nccl":
+                    dev = torch.device("cuda", torch.cuda.current_device())
+                else:
+                    dev = torch.device("cpu")
+                tmin = torch.tensor([raw], dtype=torch.int64, device=dev)
+                tmax = tmin.clone()
+                _dist.all_reduce(tmin, op=_dist.ReduceOp.MIN)
+                _dist.all_reduce(tmax, op=_dist.ReduceOp.MAX)
+                lo, hi = int(tmin.item()), int(tmax.item())
+                if lo != hi:
+                    print(f"[worker] C1 train loader length MISMATCH across ranks: "
+                          f"rank {_dist.get_rank()} local={raw} batches "
+                          f"({len(self.sampler)} samples/rank), global min={lo} max={hi} "
+                          f"-> all ranks iterate {lo} batches", flush=True)
+                self._cluster_len = lo
+            except Exception as e:
+                print(f"[worker] C1 train loader length align failed (using local length): {e}", flush=True)
+
+        def __len__(self):
+            cached = getattr(self, "_cluster_len", None)
+            if cached is not None:
+                return cached
+            return _OrigIDL.__len__(self)
+
+        def __iter__(self):
+            # Generator function on purpose: Ultralytics calls enumerate(train_loader)
+            # twice on rank (-1/0) (first plain, then wrapped in TQDM). An eager
+            # __iter__ would report/advance epoch state on the abandoned first call;
+            # with yield from, the body runs once, when iteration actually starts.
+            if getattr(self, "_cluster_is_train", False):
+                sampler = getattr(self, "sampler", None)
+                _EPOCH_NO["n"] += 1
+                _STEP_COUNT["n"] = 0
+                _report_epoch("start", len(self.dataset), len(sampler) if sampler is not None else -1, len(self))
+            yield from super().__iter__()
 
     _udb.InfiniteDataLoader = _PersistentIDL
-    print("[worker] InfiniteDataLoader patched: persistent_workers=True")
+    print("[worker] InfiniteDataLoader patched: persistent_workers=True + per-epoch rank report")
 except Exception as _e:
     print(f"[worker] persistent-workers patch failed: {_e}")
 
@@ -76,6 +198,15 @@ try:
         bound = sig.bind_partial(*a, **k)
         if not bound.arguments.get("shuffle", True):
             bound.arguments["workers"] = 0
+        # Solo/single-process runs have no process group; force the non-distributed
+        # sampler so DistributedSampler is never constructed without a PG.
+        try:
+            import torch.distributed as _d
+            if not (_d.is_available() and _d.is_initialized() and _d.get_world_size() > 1):
+                if "rank" in bound.arguments:
+                    bound.arguments["rank"] = -1
+        except Exception:
+            pass
         return _orig_bd(*bound.args, **bound.kwargs)
 
     _udb2.build_dataloader = _bd_no_val_workers
@@ -96,24 +227,118 @@ try:
 except Exception as _e:
     print(f"[worker] val-workers patch failed: {_e}")
 
-# Disable per-epoch validation during STUDENT training (ERR-10 workaround):
-# every attempt dies at the epoch->val transition. With val off, epochs run
-# back-to-back; best/last checkpoints still save, and val mAP is measured
-# offline (evaluate_all/quick_val_map paths, which are proven). Re-enable
-# once the epoch-end desync root cause is confirmed.
+# Per-epoch validation structure.
+# Default: validation runs on EVERY rank at the end of each epoch. The val set is
+# sharded across ranks with ContiguousDistributedSampler (rank=N -> 1/world_size of
+# the images, equal-sized slices), each rank evaluates its slice on its own GPU, and
+# Ultralytics' gather_stats() merges the slices back into one full result on rank 0.
+# This is the symmetric epoch-end path: every rank enters validate() together, so
+# the collective sequence matches across ranks.
+# CLUSTER_ALL_RANK_VAL=0 restores the old ERR-10 workaround (student val off,
+# offline eval only) if the epoch->val transition desyncs again.
+_ALL_RANK_VAL = os.environ.get("CLUSTER_ALL_RANK_VAL", "1").strip().lower() not in ("0", "false", "no")
 try:
     _orig_bta = at.base_train_args
 
-    def _bta_no_val(*a, **k):
+    def _bta_val_structure(*a, **k):
         d = _orig_bta(*a, **k)
         if k.get("is_student"):
-            d["val"] = False
+            d["val"] = _ALL_RANK_VAL
         return d
 
-    at.base_train_args = _bta_no_val
-    print("[worker] student val disabled per-epoch (ERR-10 workaround; offline eval instead)")
+    at.base_train_args = _bta_val_structure
+    if _ALL_RANK_VAL:
+        print("[worker] per-epoch validation ENABLED on all ranks (distributed val; CLUSTER_ALL_RANK_VAL=0 to disable)")
+    else:
+        print("[worker] student val disabled per-epoch (ERR-10 workaround; offline eval instead)")
 except Exception as _e:
-    print(f"[worker] val-off patch failed: {_e}")
+    print(f"[worker] val-structure patch failed: {_e}")
+
+if _ALL_RANK_VAL:
+    # Shard the validation loader across ranks. val.py builds it with rank=-1
+    # (every rank evaluates the FULL set, so gathered stats would be duplicated
+    # world_size times). Passing rank=RANK gives each rank an equal contiguous
+    # slice instead, so all systems share the validation work and gather_stats()
+    # reconstructs exactly one full-set result. workers=0 keeps val in-process.
+    try:
+        import inspect
+
+        import torch.distributed as _dist
+        import ultralytics.models.yolo.detect.val as _dv
+
+        _orig_bd_val = _dv.build_dataloader
+        _bd_val_sig = inspect.signature(_orig_bd_val)
+
+        def _bd_val_sharded(*a, **k):
+            bound = _bd_val_sig.bind_partial(*a, **k)
+            bound.arguments["workers"] = 0
+            # Standalone rank-0 validation (_ForceSingleRank) sets the
+            # ultralytics RANK global to -1: keep the full unsharded val set
+            # there, otherwise rank 0 silently validates only its DDP shard.
+            try:
+                import ultralytics.utils as _uu
+                _ultra_rank = int(getattr(_uu, "RANK", -1))
+            except Exception:
+                _ultra_rank = -1
+            if _dist.is_available() and _dist.is_initialized() and _ultra_rank >= 0:
+                bound.arguments["rank"] = _dist.get_rank()
+            else:
+                bound.arguments["rank"] = -1
+            return _orig_bd_val(*bound.args, **bound.kwargs)
+
+        _dv.build_dataloader = _bd_val_sharded
+        print("[worker] val dataloader sharded across ranks (ContiguousDistributedSampler, workers=0)")
+    except Exception as _e:
+        print(f"[worker] val-shard patch failed: {_e}")
+
+# --- Cluster sync structure: live image-count check + epoch barriers ----------
+# At every epoch end each rank all-gathers the number of training images it is
+# working on (dataset size, and sampler size = images per epoch). A mismatch is
+# printed immediately (and aborts if CLUSTER_SYNC_ABORT=1) because unequal epoch
+# lengths are what turn the epoch tail into a mismatched-collective deadlock.
+# Every rank then WAITS for the others before and after validation, so a slow
+# rank becomes a clean wait instead of a rank running ahead into the next epoch.
+try:
+    import torch.distributed as _dist2
+    from ultralytics.engine.trainer import BaseTrainer as _BT
+
+    _orig_validate_sync = _BT.validate
+    _orig_opt_step = _BT.optimizer_step
+
+    def _opt_step_counted(self):
+        # One call = one synced gradient step (the DDP all-reduce point).
+        _STEP_COUNT["n"] += 1
+        impl = getattr(self, "_cluster_optimizer_step_impl", None)
+        if impl is not None:
+            return impl(self)
+        return _orig_opt_step(self)
+
+    def _validate_sync(self):
+        # The per-rank numbers are reported by _report_epoch() (file-based, no
+        # collective). The optional barrier makes every rank wait for the others
+        # before/after validation - but if the ranks' collective sequences are
+        # already offset it deadlocks, so it is opt-in (CLUSTER_EPOCH_BARRIER=1).
+        synced = _dist2.is_available() and _dist2.is_initialized()
+        use_barrier = os.environ.get("CLUSTER_EPOCH_BARRIER", "0").strip().lower() in ("1", "true", "yes")
+        if synced and use_barrier and getattr(self, "train_loader", None) is not None:
+            sampler = getattr(self.train_loader, "sampler", None)
+            _report_epoch("end", len(self.train_loader.dataset),
+                          len(sampler) if sampler is not None else -1,
+                          len(self.train_loader), steps=_STEP_COUNT["n"])
+            print("[sync] waiting for every rank to finish the train loop...", flush=True)
+            _dist2.barrier()
+        try:
+            return _orig_validate_sync(self)
+        finally:
+            if synced and use_barrier and getattr(self, "train_loader", None) is not None:
+                _dist2.barrier()
+                print("[sync] validation finished on all ranks", flush=True)
+
+    _BT.optimizer_step = _opt_step_counted
+    _BT.validate = _validate_sync
+    print("[worker] cluster sync structure: barriers around validation")
+except Exception as _e:
+    print(f"[worker] cluster sync patch failed: {_e}")
 
 # faulthandler: send SIGUSR1 to a hung rank to dump all thread stacks to the log.
 try:
@@ -157,7 +382,14 @@ def _local_distill_yaml():
         shared_yaml = _orig_build_distill_once(teacher, merged_yaml, device)
         if _count(local_dir) != _count(shared_dir):
             print(f"[worker] local distill stale (local={_count(local_dir)} shared={_count(shared_dir)}); rsyncing...")
-            subprocess.run(["rsync", "-a", str(shared_dir) + "/", str(local_dir) + "/"], check=False)
+        # Always mirror exactly: equal counts can still hide different file
+        # names, and any name mismatch changes this rank's dataset length.
+        # Audit fix: never ignore rsync failures - a partial local copy changes this
+        # rank's loader length and desyncs the epoch tail.
+        subprocess.run(["rsync", "-a", "--delete", str(shared_dir) + "/", str(local_dir) + "/"],
+                       check=True, timeout=3600)
+        if _count(local_dir) != _count(shared_dir):
+            raise RuntimeError(f"[worker] local distill sync mismatch: local={_count(local_dir)} shared={_count(shared_dir)}")
         cfg = _yaml.safe_load(Path(shared_yaml).read_text())
         cfg["path"] = str(local_dir.resolve())
         local_yaml = Path.home() / "nidar_local" / "data_distill_local.yaml"
@@ -176,42 +408,11 @@ _local_wrap = _local_distill_yaml()
 if _local_wrap is not None:
     at.build_distill_once = _local_wrap
 
-if int(os.environ.get("RANK", "0")) != 0:
+if _WORLD > 1 and _RANK != 0:
     def merge_datasets(folders):
-        import time
-
-        out_dir = at.DATA_DIR / "merged"
-        merged_yaml = out_dir / "data_merged.yaml"
-        # Rank 0 rmtree()s and rebuilds datasets/merged at startup, so the yaml may not
-        # exist yet (or may vanish mid-rebuild) when rank 1 arrives. The real
-        # merge_datasets() writes data_merged.yaml + the per-source yamls only at its
-        # very end, so "all yamls present and mtime-stable" = rank 0's merge is done.
-        deadline = time.time() + 3600
-        last_mtime, stable_since = None, None
-        while time.time() < deadline:
-            ok = merged_yaml.exists() and all(
-                (out_dir / f"data_test_{tag}.yaml").exists() for tag in folders
-            )
-            if ok:
-                mtime = merged_yaml.stat().st_mtime
-                if mtime == last_mtime:
-                    if stable_since is not None and time.time() - stable_since >= 15:
-                        break
-                else:
-                    last_mtime, stable_since = mtime, time.time()
-            else:
-                last_mtime, stable_since = None, None
-            time.sleep(5)
-        else:
-            raise RuntimeError(f"[worker] timed out waiting for rank 0 to finish the merged dataset ({merged_yaml})")
-        has_test = (out_dir / "test" / "images").exists()
-        per_source = []
-        for tag in folders:
-            y = out_dir / f"data_test_{tag}.yaml"
-            if y.exists():
-                per_source.append((tag, str(y)))
-        print("[worker] reusing merged dataset from master (no rebuild on rank 1)")
-        return str(merged_yaml), has_test, per_source
+        # Delegate to the single shared run-token handshake in advance_training
+        # (audit fix: stale data_merged.yaml from a previous launch is never reused).
+        return at._wait_merged_dataset(folders)
 
     at.merge_datasets = merge_datasets
 
@@ -229,7 +430,7 @@ if int(os.environ.get("RANK", "0")) != 0:
     at.TEACHER_WORKERS = 8
     at.STUDENT_WORKERS = 0
 
-if int(os.environ.get("RANK", "0")) == 0:
+if _WORLD > 1 and _RANK == 0:
     at.STUDENT_WORKERS = 0
 
 import cluster_launch

@@ -1,10 +1,12 @@
 # NIDAR Training — Error & Incident Log
 
-**Cluster:** 2-node DDP — worker1 `192.168.1.11` (RTX 4070 12 GB) + worker2 `192.168.2.12`
-(RTX 4070 12 GB), dataset/GUI host `192.168.1.10` (RTX 5050) serving the project over sshfs.
+**Cluster (current, 2026-12-21):** 3-node DDP — master `10.42.0.1` (rank 0, RTX 4070 12 GB),
+worker1 `10.42.0.2` (rank 1, RTX 4070 12 GB, user `jathnielj`), worker2 `10.42.1.50`
+(rank 2, RTX 4070 12 GB, user `arco`). Master serves the project over sshfs at the same
+path on every node (`/home/jathnielj/Documents/NIDAR/Model Training -> /home/jathnielj/nidar_project`).
 **Software:** Python 3.14.4 · PyTorch 2.14.0+cu130 · Ultralytics 8.4.183 ·
-NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
-**Period covered:** 15–17 Dec 2026 (teacher epochs 38–66, first student attempts).
+NCCL 2.30.7 · NVIDIA driver 595.112.07 · Ubuntu 26.04 · 14 GB RAM per worker.
+**Period covered:** 15–21 Dec 2026 (teacher epochs 38–66, first student attempts, 3-node smoke/relaunch).
 **Status key:** ✅ FIXED & VERIFIED · 🔧 FIXED, MONITORING · 🟠 OPEN / UNDER INVESTIGATION
 
 ## Summary table
@@ -20,13 +22,15 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
 | ERR-07 | Standalone `model.val()` crashes pre-training | Teacher eval (trust path) | Validator calls `dist.get_world_size()` on an uninitialized group (RANK env set, no train ran) | ✅ |
 | ERR-08 | Rank1 `FileNotFoundError: data_merged.yaml` | Rank1 startup | Rank0 `rmtree`s rebuilt `datasets/merged` while rank1 arrives | ✅ |
 | ERR-09 | KD callback `AttributeError: 'DistributedDataParallel' object has no attribute 'model'` | Student start | Callback assumes unwrapped model; DDP hands it the wrapper | ✅ |
-| ERR-10 | Epoch-end collective desync (identical SeqNum 3965 every attempt) | Student epoch 1 → val | **KD aligner CUDA OOM kills one rank at epoch tail** → peer hangs at next collective. Fixed with OOM guard around KD loss | ✅ |
+| ERR-10 | Epoch-end collective desync / validation transition failures | Student epoch 1 → val | Kills traced through KD aligner CUDA OOM at epoch tail, then `final_eval` shared-checkpoint strip race + Ultralytics package drift. Fixed with KD OOM guard, atomic strip + broadcast handshake, package parity; verified 3-rank smoke epoch-1 val | ✅ |
 | ERR-11 | Rate fluctuations + ~20 s stalls; stall window 10 img/s | Student epoch 1 | sshfs JPEG reads (~35 MB/s), RAM/swap thrash, KD bursts, dense batches | 🔧 |
 | ERR-12 | RAM OOM at epoch-1 validation spawn (batch16 + disk cache) | Student epoch 1 val | 8+8 workers + `.npy` cache + 9.6 GB main RSS on 14 GB node | ✅ (mitigated) |
 | ERR-13 | Guardian kills a healthy starting run (false GPU_IDLE) | Guardian v1 live test | GPU-idle/stall rules fire during merge phase; `kill_leftovers` was model-selectable | ✅ |
 | ERR-14 | Bind-mounting a local copy over sshfs fails | Speed optimisation | Kernel refuses bind mount onto a FUSE subdirectory | ✅ (workaround) |
 | ERR-15 | GitHub/Ollama downloads die (TLS/DNS timeouts) | Tooling on master | Master's flapping IPv6 route + DNS timeouts to github.com / R2 | 🔧 |
 | ERR-16 | Orphaned dataloader workers survive crashes | Post-crash cleanup | SIGKILLed mains leave forkserver/spawn workers holding GPU contexts | 🔧 |
+| ERR-17 | `final_eval` checkpoint race + Ultralytics drift across nodes | 3-rank smoke / epoch tail | Rank 0 stripped `last.pt`/`best.pt` in place while followers loaded `best.pt` over sshfs; `LOCAL_RANK=0` on every node made the zero-first barrier ineffective; package files differed between nodes | ✅ |
+| ERR-18 | Dashboard/launcher config drift | Dashboard & launch | Stale 2-node node list, `:8765` defaults, password in env, SSH parsing without per-host users | ✅ |
 
 ---
 
@@ -149,7 +153,7 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
   indices `[16, 19, 22]` and strides wrapped vs bare; live run logs
   `Engine attached with 3 feature-pair(s)`.
 
-## ERR-10 — Epoch-end collective desync (SeqNum 3965) 🟠 OPEN
+## ERR-10 — Epoch-end collective desync (SeqNum 3965) ✅ RESOLVED (21 Dec 2026)
 
 - **Symptom (every student attempt, all configs):** epoch 1 trains fully, then at the
   epoch→validation transition the ranks desync permanently and die with NCCL
@@ -288,9 +292,24 @@ NCCL 2.30.7 · NVIDIA driver 595.x · Ubuntu 26.04 · 14 GB RAM per worker.
   while the DDP transition is diagnosed offline. Note: one DDP "bisect 2"
   verdict was later found confounded — the solo launch overlapped it on
   worker1 — so the no-sync-on config still owes one clean retest.
-- **Impact:** student training cannot pass epoch 1 until resolved; teacher artifacts
-  and the distill set are unaffected and reused across attempts (~15 min overhead
+- **Impact (historical):** student training could not pass epoch 1 until resolved; teacher artifacts
+  and the distill set were unaffected and reused across attempts (~15 min overhead
   per attempt: merge + teacher eval; distill/pseudo-labels are reused).
+- **Final resolution (21 Dec 2026):** two distinct epoch-tail faults were fixed:
+  (1) the KD aligner CUDA OOM (OOM guard, already described), and (2) in the 3-node
+  smoke, `BaseTrainer.final_eval()` stripping `last.pt`/`best.pt` in place while
+  all ranks read `best.pt` over sshfs (every node has `LOCAL_RANK=0`, so the
+  `torch_distributed_zero_first` barrier did not CPU-synchronize the ranks). Fix:
+  `cluster_launch._apply_trainer_patches()` installs a DDP-safe `final_eval` that
+  atomically strips on rank 0 (`strip_optimizer` to temp + `os.replace`) and
+  broadcasts a status object before any follower loads the checkpoint; runtime
+  Ultralytics `.py` hashes are checked for parity across all 3 nodes by
+  `scripts/preflight_cluster.sh`. Verified: 3-rank smoke trained epoch 1 with
+  identical sync reports on all ranks, completed all-rank distributed validation
+  and epoch barriers, passed `final_eval` and multi-rank export, and returned
+  `ALL_OK` / exit 0 on all ranks. Distributed validation (`CLUSTER_ALL_RANK_VAL=1`)
+  and epoch barriers (`CLUSTER_EPOCH_BARRIER=1`) are enabled again. See
+  `docs/CHANGES_2026-12-20_cluster_sync.md` §7–§8.
 
 ## ERR-11 — Rate fluctuations and ~20 s stalls 🔧
 
@@ -383,6 +402,48 @@ Measured on student epoch 1 (batch 16 global, local copies — the best config s
   Verify `pgrep -c` == 0 and GPU memory back to idle before relaunching.
   Guardian's restart executor performs exactly this sequence internally.
 
+## ERR-17 — `final_eval` checkpoint race + Ultralytics drift across nodes ✅
+
+- **Symptom (3-rank smoke):** ranks 1/2 died in `_do_train -> final_eval`
+  loading `best.pt` with `RuntimeError: PytorchStreamReader failed reading zip
+  archive: failed finding central directory`; rank 0 then hung in the final
+  validator. Logs showed rank 0 stripping `last.pt`/`best.pt` at that moment.
+- **Root cause:** stock Ultralytics `final_eval` calls `strip_optimizer` on rank 0
+  and then validates `best.pt` on all ranks. On this cluster the checkpoints live
+  on rank 0's disk and are read over sshfs; `torch_distributed_zero_first(LOCAL_RANK)`
+  cannot order the ranks because all three nodes use `LOCAL_RANK=0`, and an NCCL
+  `dist.barrier()` is asynchronous on the GPU stream, so follower CPUs proceeded
+  mid-rewrite. Separately, worker2's `models/yolo/detect/train.py` was an older
+  copy (231 Ultralytics `.py` files differed between nodes), a known ERR-10-class
+  hazard (different collective behaviour per rank).
+- **Fix:** `cluster_launch._apply_trainer_patches()` patches `BaseTrainer.final_eval`
+  for DDP only: rank 0 strips to `path.stripping.<pid>.tmp` and `os.replace`s it,
+  then publishes `[status]` via `dist.broadcast_object_list(src=0)`; followers
+  raise on an error status, otherwise all ranks validate the completed checkpoint.
+  Non-DDP runs delegate to the original method. All 231 Ultralytics `.py` files
+  were synchronized across nodes and the hashes added to the preflight gate.
+  `strip_optimizer`'s return value is used to carry `train_results` into `best.pt`.
+- **Verified:** 3-rank smoke exit 0 everywhere (`ALL_OK`), with atomic strip
+  lines and successful final validation; preflight reports 231/231 identical
+  files on all 3 nodes.
+
+## ERR-18 — Dashboard/launcher configuration drift ✅
+
+- **Symptoms:** stale 2-node node list, references to `:8765`, a password in
+  `dashboard.env`, and SSH parsing that could not use per-host users (worker2
+  must be reached as `arco`).
+- **Fix:** `training_dashboard.py` defaults to
+  `10.42.0.1:master:jathnielj,10.42.0.2:worker1:jathnielj,10.42.1.50:worker2:arco`,
+  uses port 8766 by default with a duplicate-port guard, queries the per-node GPU
+  agent `:8767` first and falls back to BatchMode SSH with the per-host user;
+  `CLUSTER_NODES` supports `ip[:role][:user]` or `user@ip[:role]`. `dashboard.env`
+  contains no password. `cluster_launch.py` and `training_dashboard.py` CLI
+  defaults are both 8766. The launch banner is node-count neutral
+  (`===== NIDAR CLUSTER LAUNCH … =====`), with the dashboard still accepting
+  legacy `TWO-4070`/`SOLO` banners.
+- **Verified:** `/api/status` reports all three nodes `ok=true` (one GPU each,
+  correct per-host user); `/api/data` reports fresh log age and the current run.
+
 ---
 
 ## Diagnostic playbook (what actually cracked these)
@@ -404,14 +465,21 @@ Measured on student epoch 1 (batch 16 global, local copies — the best config s
    `pgrep -f '[w]orker_launch.py --yes'` pattern and confirm etime; duplicates and
    orphans invalidated several early "is it alive?" checks.
 
-## Open items (as of 17 Dec 2026)
+## Open items (status 21 Dec 2026)
 
-- 🟠 **ERR-10 epoch-end desync** — bisect attempt (KD off) in flight; targeted fix
-  follows its verdict (candidate patches prepared: skip EMA broadcasts in
-  `validate()`, align accumulate/entry sync at epoch boundary).
+- ✅ **ERR-10 epoch-end desync** resolved (KD OOM guard + DDP-safe `final_eval` +
+  package/route parity); all-rank validation and epoch barriers re-enabled and
+  verified in the 3-rank smoke. ✅ **ERR-17/18** resolved (shared-checkpoint strip
+  race, Ultralytics drift, dashboard/launcher defaults).
 - 🔧 **Guardian model upgrade** to `qwen2.5-coder:7b` (pull blocked by ERR-15);
   `qwen2.5:3b` suffices for allowlisted triage meanwhile.
-- 🔧 **GitHub account cleanup** (4 repo deletions + profile fields) pending a
-  successful device-code approval window (ERR-15).
+- 🔧 **GitHub account cleanup** (repo deletions + profile fields, ERR-15) and
+  pushing the locally committed documentation/scripts: SSH key rejected and no
+  `gh` CLI/token, so `git push` is currently blocked.
 - 🔧 **Pins** must be set via the web UI — GitHub removed the GraphQL pin mutation
   (`pinRepository` no longer exists on the Mutation type).
+- 🔧 **Worker persistence:** no non-interactive sudo on workers, so systemd
+  `enable-linger`/system-level units cannot be installed there; the master's
+  dashboard (`nidar-master.service`, :8766) and GPU agent
+  (`nidar-gpu-agent.service`, :8767) persist as user units, worker agents are
+  started manually. Inter-subnet routes must be re-added after a reboot.

@@ -2,6 +2,7 @@
 """Lightweight local web dashboard to observe training + dataset download progress."""
 import argparse
 import csv
+import getpass
 import json
 import os
 import re
@@ -514,7 +515,7 @@ HTML = r"""<!doctype html>
         <div class="table-wrap" style="max-height:270px;">
           <table id="clusterTable"><thead><tr><th>Node</th><th>Role</th><th>GPU</th><th>Util</th><th>Memory</th><th>RAM avail</th><th>Temp</th><th>Power</th><th>Status</th></tr></thead><tbody></tbody></table>
         </div>
-        <div class="small muted note">Remote nodes queried via SSH (set CLUSTER_SSH_PASSWORD / CLUSTER_SSH_USER if needed).</div>
+        <div class="small muted note">Remote nodes queried via HTTP GPU agent :8767, fallback SSH key auth (per-host users in CLUSTER_NODES: ip[:role][:user]).</div>
       </section>
     </div>
 
@@ -1053,6 +1054,7 @@ function renderStatus(data){
     ['Role', sys.role || '-'],
     ['Log file', sys.log_file || '-'],
     ['Log size', bytes(sys.log_size || 0)],
+    ['Log updated', sys.log_age === undefined || sys.log_age === null ? '-' : (sys.log_age + 's ago' + (sys.log_stale ? ' · STALE' : ''))],
     ['Latest run', sys.latest_run || '-'],
     ['Python', sys.python || '-'],
   ];
@@ -1258,10 +1260,32 @@ _PIPELINE_STAGES = [
 _EXPORT_DONE_RE = re.compile(r"NCNN model exported to:")
 
 
-def _current_run_segment(clean):
-    """Log slice since the last cluster relaunch banner (ignores previous runs' markers)."""
-    marks = list(re.finditer(r"===== (?:TWO-4070|SOLO(?:-MIN|-OPT)?)\b", clean))
+def _current_run_segment(clean, include_stage_starts=False):
+    """Log slice since the last cluster relaunch banner (ignores previous runs' markers).
+
+    The launch scripts do not always print the '===== NIDAR CLUSTER' banner, so
+    include_stage_starts also resets on per-stage startup markers - otherwise the
+    dashboard keeps showing progress lines from runs that already ended.
+    """
+    marks = list(re.finditer(r"===== (?:NIDAR CLUSTER|TWO-4070|SOLO(?:-MIN|-OPT)?)\b", clean))
+    if include_stage_starts:
+        marks += list(re.finditer(r"Target Resolution Profile:|\[DDP\] initializing default process group", clean))
+        marks.sort(key=lambda m: m.start())
     return clean[marks[-1].start():] if marks else clean
+
+
+def _launch_segment(clean):
+    """Log slice for the CURRENT launch only.
+
+    Anchors on the launch banner when present, and otherwise on the merged-dataset
+    build ('Generated N zoom-controlled ... patches'), which rank 0 prints near the
+    start of every launch. Without this the pipeline card kept treating stages from
+    previous runs as 'done' (e.g. an export from yesterday while a new run is at
+    student training).
+    """
+    marks = [m.start() for m in re.finditer(r"===== (?:NIDAR CLUSTER|TWO-4070|SOLO(?:-MIN|-OPT)?)\b", clean)]
+    marks += [m.start() for m in re.finditer(r"Generated \d+ zoom-controlled", clean)]
+    return clean[max(marks):] if marks else clean
 
 
 def _count_dir_files(path):
@@ -1317,7 +1341,7 @@ def pipeline_status(log_text=None):
     if log_text is None:
         log_file = Path(os.environ.get("TRAINING_LOG_FILE", str(DEFAULT_LOG)))
         log_text = tail_file(log_file, 4_000_000)
-    seg = _current_run_segment(_strip_ansi(log_text))
+    seg = _launch_segment(_strip_ansi(log_text))
     starts = []
     for _key, _label, pat in _PIPELINE_STAGES:
         ms = list(re.finditer(pat, seg))
@@ -1387,7 +1411,7 @@ def activity_status(log_text=None):
     if log_text is None:
         log_file = Path(os.environ.get("TRAINING_LOG_FILE", str(DEFAULT_LOG)))
         log_text = tail_file(log_file, 2_000_000)
-    seg = _current_run_segment(_strip_ansi(log_text))
+    seg = _current_run_segment(_strip_ansi(log_text), include_stage_starts=True)
     events = []  # (pos, label, detail, percent)
 
     def add(m, label, detail, pct=None):
@@ -1433,6 +1457,22 @@ def activity_status(log_text=None):
         g = tm[-1].groupdict()
         add(tm[-1], "Training", f"epoch {g['epoch']}/{g['total_epochs']} batch {g['batch']}/{g['total_batches']}",
             pct=float(g["pct"]) if g.get("pct") else None)
+    for m in re.finditer(r"\[sync\] epoch (\d+) rank (\d+) \([^)]*\): dataset=(\d+) images/epoch=(-?\d+) batches=(\d+)", seg):
+        add(m, "Rank sync", f"epoch {m.group(1)} rank {m.group(2)}: {m.group(4)} images, {m.group(5)} batches", pct=100.0)
+    for m in re.finditer(r"\[sync\] epoch (\d+): all (\d+) ranks agree \((-?\d+) images, (\d+) batches\)", seg):
+        add(m, "Rank sync", f"epoch {m.group(1)}: all {m.group(2)} ranks agree ({m.group(3)} images, {m.group(4)} batches)", pct=100.0)
+    for m in re.finditer(r"\[sync\] epoch (\d+): WARNING ranks DISAGREE", seg):
+        add(m, "Rank sync", f"MISMATCH epoch {m.group(1)}: ranks disagree on images/epoch")
+    for m in re.finditer(r"\[sync\] epoch (\d+): WARNING only (\d+)/(\d+) ranks reported", seg):
+        add(m, "Rank sync", f"epoch {m.group(1)}: only {m.group(2)}/{m.group(3)} ranks reported")
+    for m in re.finditer(r"\[sync\] epoch (\d+): all \d+ ranks have the same (\w[\w ]*) \((\d+)\)", seg):
+        add(m, "Rank sync", f"epoch {m.group(1)}: same {m.group(2)} ({m.group(3)})", pct=100.0)
+    for m in re.finditer(r"\[sync\] epoch (\d+): WARNING - (\w[\w ]*) DIFFER across ranks: (\[[^\]]*\])", seg):
+        add(m, "Rank sync", f"MISMATCH epoch {m.group(1)} {m.group(2)}: {m.group(3)}")
+    for m in re.finditer(r"\[sync\] waiting for every rank", seg):
+        add(m, "Rank sync", "waiting at barrier (epoch end)")
+    for m in re.finditer(r"\[sync\] validation finished on all ranks", seg):
+        add(m, "Rank sync", "validation finished on all ranks", pct=100.0)
     for m in re.finditer(r"rectangular 16:9 refinement", seg):
         add(m, "Rect fine-tune", "20-epoch rectangular refinement")
     for m in re.finditer(r"NCNN model exported to: (\S+)", seg):
@@ -1457,14 +1497,14 @@ def activity_status(log_text=None):
 
 def parse_training_progress(log_text, total_epochs_hint=None, completed_epochs=0):
     """Live overall + per-epoch progress parsed from the Ultralytics log tail."""
-    clean = _current_run_segment(_strip_ansi(log_text))
+    clean = _current_run_segment(_strip_ansi(log_text), include_stage_starts=True)
     train_matches = list(_PROGRESS_RE.finditer(clean))
     val_matches = list(_VAL_PROGRESS_RE.finditer(clean))
     last_train = train_matches[-1] if train_matches else None
     last_val = val_matches[-1] if val_matches else None
     # Pseudo-labelling (distill build) runs before the student train() exists, so no
     # epoch lines appear during it; surface it as its own phase with live file counts.
-    _seg = _current_run_segment(clean)
+    _seg = _current_run_segment(clean, include_stage_starts=True)
     _distill = _distill_progress(_seg)
     if _distill and _distill["active"]:
         _offset = len(clean) - len(_seg)
@@ -1598,17 +1638,42 @@ def parse_training_progress(log_text, total_epochs_hint=None, completed_epochs=0
             "percent": None, "epoch_percent": None, "epoch": None, "total_epochs": None, **base}
 
 
+def log_status():
+    """Freshness of the training log, so the GUI can flag stale data."""
+    log_file = Path(os.environ.get("TRAINING_LOG_FILE", str(DEFAULT_LOG)))
+    try:
+        st = log_file.stat()
+    except OSError:
+        return {"path": str(log_file), "exists": False, "size": 0, "mtime": None, "age": None, "stale": True}
+    age = max(0, int(time.time() - st.st_mtime))
+    return {
+        "path": str(log_file), "exists": True, "size": st.st_size,
+        "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
+        "age": age, "stale": age > 120,
+    }
+
+
 def get_training_progress(selected=None, rows=None):
     log_file = Path(os.environ.get("TRAINING_LOG_FILE", str(DEFAULT_LOG)))
+    try:
+        log_mtime = log_file.stat().st_mtime
+    except OSError:
+        log_mtime = 0
     runs = find_runs()
     is_latest = (not runs) or (selected is not None and selected.get("path") == runs[0]["path"])
-    if selected is not None and not is_latest:
-        return parse_training_progress("", total_epochs_hint=selected.get("total_epochs"),
-                                       completed_epochs=len(rows or []))
+    # A run whose markers are much older than the log is not the live run: training
+    # writes no results.csv for the current run, so the newest CSV is often an old
+    # completed run. Trusting it would show its completed-epoch count as current.
+    selected_is_stale = (
+        selected is not None and log_mtime and selected.get("mtime") and selected["mtime"] < log_mtime - 600
+    )
+    use_rows = selected is not None and is_latest and not selected_is_stale
+    if selected is not None and not use_rows:
+        return parse_training_progress(tail_file(log_file, 300_000), total_epochs_hint=None, completed_epochs=0)
     hint = selected.get("total_epochs") if selected is not None else None
     if hint is None and runs:
         hint = runs[0].get("total_epochs")
-    completed = len(rows or []) if selected is not None else 0
+    completed = len(rows or []) if use_rows else 0
     return parse_training_progress(tail_file(log_file, 300_000), total_epochs_hint=hint,
                                    completed_epochs=completed)
 
@@ -1698,7 +1763,7 @@ def query_gpus_local():
         return {"ok": False, "gpus": [], "error": str(e)}
 
 
-def query_gpus_remote(ip):
+def query_gpus_remote(ip, user=None):
     # 1) Try HTTP GPU agent first (no SSH needed, avoids lockouts). Default port 8767.
     agent_port = os.environ.get("CLUSTER_GPU_AGENT_PORT", "8767")
     try:
@@ -1713,21 +1778,21 @@ def query_gpus_remote(ip):
     except Exception:
         pass
 
-    # 2) Fallback to SSH.
-    user = os.environ.get("CLUSTER_SSH_USER", os.environ.get("USER", ""))
+    # 2) Fallback to SSH key authentication (no password/sshpass path). The
+    # per-host user comes from the CLUSTER_NODES entry, else CLUSTER_SSH_USER
+    # or the dashboard process user.
+    if not user:
+        user = os.environ.get("CLUSTER_SSH_USER") or getpass.getuser()
     target = f"{user}@{ip}" if user else ip
     remote_cmd = "nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits"
-    base = ["ssh", "-o", "ConnectTimeout=3", "-o", "StrictHostKeyChecking=accept-new"]
-    pw = os.environ.get("CLUSTER_SSH_PASSWORD", "")
-    env = None
-    if pw:
-        env = os.environ.copy()
-        env["SSHPASS"] = pw
-        cmd = ["sshpass", "-e"] + base + ["-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no", target, remote_cmd]
-    else:
-        cmd = base + ["-o", "BatchMode=yes", target, remote_cmd]
+    cmd = [
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "PasswordAuthentication=no", "-o", "PubkeyAuthentication=yes",
+        target, remote_cmd,
+    ]
     try:
-        out = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT, timeout=8, env=env)
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT, timeout=8)
         return {"ok": True, "gpus": _parse_nvidia_smi_csv(out), "error": "", "source": "ssh"}
     except Exception as e:
         msg = str(e)
@@ -1736,9 +1801,33 @@ def query_gpus_remote(ip):
         return {"ok": False, "gpus": [], "error": msg}
 
 
+def _parse_cluster_node(part, default_user=""):
+    """Parse one CLUSTER_NODES entry.
+
+    Accepted forms: ``ip``, ``ip:role``, ``ip:role:user``, ``user@ip[:role]``.
+    The role defaults to ``"node"`` and the user falls back to ``default_user``.
+    """
+    part = part.strip()
+    user = default_user
+    if "@" in part:
+        user_part, part = part.split("@", 1)
+        user = user_part.strip() or user
+    fields = [f.strip() for f in part.split(":")]
+    ip = fields[0] if fields else ""
+    role = fields[1] if len(fields) > 1 and fields[1] else "node"
+    if len(fields) > 2 and fields[2]:
+        user = fields[2]
+    return ip, role, user
+
+
 def cluster_status():
-    # CLUSTER_NODES format: "ip[:role]" comma-separated. First is treated as master by default.
-    raw = os.environ.get("CLUSTER_NODES", "192.168.1.10:master,192.168.1.11:worker1")
+    # CLUSTER_NODES format: "ip[:role][:user]" (or "user@ip[:role]") comma-separated.
+    # First is treated as master by default.
+    raw = os.environ.get(
+        "CLUSTER_NODES",
+        "10.42.0.1:master:jathnielj,10.42.0.2:worker1:jathnielj,10.42.1.50:worker2:arco",
+    )
+    default_user = os.environ.get("CLUSTER_SSH_USER") or getpass.getuser()
     nodes = []
     local_ips = {"127.0.0.1", "localhost"}
     try:
@@ -1750,20 +1839,16 @@ def cluster_status():
         part = part.strip()
         if not part:
             continue
-        if ":" in part:
-            ip, role = part.rsplit(":", 1)
-        else:
-            ip, role = part, "node"
-        ip = ip.strip()
-        role = role.strip()
+        ip, role, user = _parse_cluster_node(part, default_user)
         is_local = ip in local_ips
         if is_local:
             res = query_gpus_local()
         else:
-            res = query_gpus_remote(ip)
+            res = query_gpus_remote(ip, user=user)
         nodes.append({
             "ip": ip,
             "role": role,
+            "user": user,
             "local": is_local,
             "ok": res["ok"],
             "error": res["error"],
@@ -1816,6 +1901,7 @@ class Handler(BaseHTTPRequestHandler):
                     rows = []
                 payload["selected"] = {"path": selected["path"], "label": selected["label"], "csv": str(csv_path), "run_dir": selected.get("run_dir"), "total_epochs": selected.get("total_epochs"), "rows": rows}
             payload["progress"] = get_training_progress(selected, rows)
+            payload["log"] = log_status()
             payload["activity"] = activity_status()
             payload["master_guard"] = master_guard_status()
             payload["pipeline"] = pipeline_status()
@@ -1838,10 +1924,13 @@ class Handler(BaseHTTPRequestHandler):
                 "pipeline": pipeline_status(),
                 "log_tail": terminal_text(tail_file(log_file, 4_000_000), max_lines=800),
                 "system": {
-                    "master": os.environ.get("MASTER_ADDR", "192.168.1.10"),
-                    "role": f"rank={os.environ.get('RANK','0')} world_size={os.environ.get('WORLD_SIZE','2')}",
+                    "master": os.environ.get("MASTER_ADDR", "10.42.0.1"),
+                    "role": f"rank={os.environ.get('RANK','0')} world_size={os.environ.get('WORLD_SIZE','3')}",
                     "log_file": str(log_file),
                     "log_size": log_file.stat().st_size if log_file.exists() else 0,
+                    "log_age": log_status().get("age"),
+                    "log_stale": log_status().get("stale"),
+                    "log_mtime": log_status().get("mtime"),
                     "latest_run": runs[0]["label"] if runs else None,
                     "python": os.environ.get("PYTHON_EXECUTABLE", ""),
                 },
@@ -1893,7 +1982,7 @@ def serve(host, port):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=8766)
     args = ap.parse_args()
     serve(args.host, args.port)
 

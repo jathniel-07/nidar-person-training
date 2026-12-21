@@ -69,12 +69,16 @@ CHANGE LOG
          AerialPerson-Mix inference model automatically.
     [E3] visDrone v5 added to DATASETS (datasets-7vdpa/visdrone-zzrsu v5) -> auto-downloaded from
          Roboflow into DATA_DIR/raw/visdrone on run (Linux-friendly, no local A:\ paths).
-    [E4] Roboflow dataset download uses ROBOFLOW_API_KEY from the environment.
+    [E4] Roboflow dataset download falls back to the embedded personal API key (ROBOFLOW_INFERENCE_API_KEY).
     [E5] Teacher dataset signature bumped to v3 (visDrone v5 joined insan+sard in the merged set).
     [E6] Dataset loading pipeline now loads the dataset into RAM by default (DATASET_CACHE=ram via CLI
          --cache / env DATASET_CACHE; force 'disk' if the merged set does not fit in RAM).
     [E8] DDP multi-GPU support: device is taken from torchrun's LOCAL_RANK (per-rank GPU) + NCCL env.
 """
+
+import os as _os
+_os.environ.setdefault("YOLO_AUTOINSTALL", "false")
+_os.environ.setdefault("YOLO_OFFLINE", "1")
 
 import argparse
 import gc
@@ -97,22 +101,27 @@ except ImportError:
     HAS_ALBUMENTATIONS = False
 
 # ====================================================================== ROBOFLOW INFERENCE (aerial person mix)
+# Credentials come strictly from the environment - never hardcode an API key.
+ROBOFLOW_INFERENCE_API_KEY = (
+    os.environ.get("ROBOFLOW_INFERENCE_API_KEY") or os.environ.get("ROBOFLOW_API_KEY") or ""
+)
+ROBOFLOW_INFERENCE_CLIENT = None
+INFERENCE_SDK_AVAILABLE = False
 try:
     from inference_sdk import InferenceHTTPClient, InferenceConfiguration
-
-    ROBOFLOW_INFERENCE_API_KEY = os.environ.get("ROBOFLOW_API_KEY", "")  # set via env; never commit a real key
-    ROBOFLOW_INFERENCE_CLIENT = InferenceHTTPClient(
-        api_url="https://serverless.roboflow.com",
-        api_key=ROBOFLOW_INFERENCE_API_KEY,
-    ).configure(InferenceConfiguration(
-        api_key_transport="header",  # header-based auth (inference v1.5.0+)
-    ))
-    INFERENCE_SDK_AVAILABLE = True
-except Exception as _e:
-    ROBOFLOW_INFERENCE_API_KEY = os.environ.get("ROBOFLOW_API_KEY", "")  # set via env; never commit a real key
-    ROBOFLOW_INFERENCE_CLIENT = None
-    INFERENCE_SDK_AVAILABLE = False
+except ImportError as _e:
     print(f"[Roboflow] inference-sdk unavailable ({_e}) - Roboflow inference disabled. pip install inference-sdk")
+else:
+    if not ROBOFLOW_INFERENCE_API_KEY:
+        print("[Roboflow] no API key found - set ROBOFLOW_API_KEY (or ROBOFLOW_INFERENCE_API_KEY) to enable inference")
+    else:
+        ROBOFLOW_INFERENCE_CLIENT = InferenceHTTPClient(
+            api_url=os.environ.get("ROBOFLOW_API_URL", "https://serverless.roboflow.com"),
+            api_key=ROBOFLOW_INFERENCE_API_KEY,
+        ).configure(InferenceConfiguration(
+            api_key_transport="header",  # header-based auth (inference v1.5.0+)
+        ))
+        INFERENCE_SDK_AVAILABLE = True
 
 ROBOFLOW_INFERENCE_MODEL_ID = "mixed-dataset-aerial-person/2"
 
@@ -120,6 +129,9 @@ ROBOFLOW_INFERENCE_MODEL_ID = "mixed-dataset-aerial-person/2"
 def infer_aerial_person(image_path) -> dict:
     """Run the Roboflow 'mixed-dataset-aerial-person' inference model on an image."""
     if not INFERENCE_SDK_AVAILABLE or ROBOFLOW_INFERENCE_CLIENT is None:
+        if not ROBOFLOW_INFERENCE_API_KEY:
+            raise SystemExit("Roboflow inference needs an API key: export ROBOFLOW_API_KEY=<key> "
+                             "(and pip install inference-sdk)")
         raise SystemExit("inference-sdk is required for Roboflow inference - run: pip install inference-sdk")
     return ROBOFLOW_INFERENCE_CLIENT.infer(str(image_path), model_id=ROBOFLOW_INFERENCE_MODEL_ID)
 
@@ -127,7 +139,7 @@ def infer_aerial_person(image_path) -> dict:
 # ====================================================================== CLI  [B1]
 def _parse_cli():
     ap = argparse.ArgumentParser(description="Person detection + ReID training for Raspberry Pi 5 (drone)")
-    ap.add_argument("--camera-mode", choices=["oblique", "nadir"], default="nadir",
+    ap.add_argument("--camera-mode", choices=["oblique", "nadir"], default=None,
                     help="camera orientation: 'nadir' = 90 deg dead-down (default), 'oblique' = gimbal tilt")
     ap.add_argument("--profile", default=None, help="resolution profile name (see RESOLUTION_PROFILES)")
     ap.add_argument("--hfov", type=float, default=None, help="camera horizontal FOV in degrees (default 75 - Raspberry Pi Camera Module 3 / Sony IMX708)")
@@ -135,11 +147,18 @@ def _parse_cli():
     ap.add_argument("--yes", action="store_true", help="do not prompt on unrecognised class names")
     ap.add_argument("--trust-teacher", action="store_true",
                     help="reuse an existing teacher checkpoint even without dataset_signature.json")
-    ap.add_argument("--cache", default=None, choices=["ram", "disk"],
-                    help="dataset image cache: 'ram' = load dataset images into RAM, 'disk' = file cache. "
-                         "Default: DATASET_CACHE env var or 'ram'.")
+    ap.add_argument("--cache", default=None, choices=["ram", "disk", "off"],
+                    help="dataset image cache: 'ram' = load dataset images into RAM, 'disk' = file cache, "
+                         "'off' = stream from disk. Default: DATASET_CACHE env var or 'ram'.")
     ap.add_argument("--failsafe", action="store_true",
                     help="failsafe: if a training run crashes, retry once automatically with cache='disk' and device='cpu'.")
+    ap.add_argument("--no-kd", action="store_true",
+                    help="ablation: disable online KD (no teacher feature/logit/DFL distillation).")
+    ap.add_argument("--no-pseudo", action="store_true",
+                    help="ablation: disable offline teacher pseudo-labelling (train on GT only).")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="smoke-check only: validate class maps, merged splits, P2 forward/backward, KD hook "
+                         "pairing and ONNX candidate counts, then exit without training.")
     args, _ = ap.parse_known_args()
     return args
 
@@ -150,7 +169,9 @@ _ARGS = _parse_cli()
 RUN_DETECTOR = True
 RUN_REID = True
 
-ENABLE_ONLINE_KD = True             # Online CWD Feature + Soft-Logit + DFL Distillation
+ENABLE_ONLINE_KD = not _ARGS.no_kd   # Online CWD Feature + Soft-Logit + DFL Distillation (--no-kd ablates)
+ENABLE_PSEUDO_LABELS = not _ARGS.no_pseudo  # offline teacher pseudo-labels (--no-pseudo ablates)
+DRY_RUN = bool(_ARGS.dry_run)       # smoke-check mode: validate wiring, then exit
 ENABLE_SAHI_SLICING = True          # Generate zoomed high-SNR patches for tiny aerial persons
 ENABLE_RECT_FINETUNE = True         # 20-epoch rect=True, mosaic=0.0 refinement after main training
 USE_CUSTOM_P2_STUDENT = True        # Build a stride-4 P2 small-person student architecture
@@ -193,9 +214,7 @@ FORCE_REDOWNLOAD = False
 # Roboflow-hosted sources (insan / sard / visdrone) above are auto-downloaded into
 # DATA_DIR/raw/<tag> by download_all(). Local folder overrides (must contain data.yaml)
 # can be listed here; Roboflow-hosted v5 now arrives automatically, so no local path is needed.
-EXTRA_DATASETS = [
-    # "<path-to-project>/datasets/raw/visdrone",  # optional local folder override (must contain data.yaml)
-]
+EXTRA_DATASETS = [p for p in os.environ.get("EXTRA_DATASETS", "").split(os.pathsep) if p.strip()]
 
 # ====================================================================== RESOLUTION PROFILES
 # FPS values are CONSERVATIVE estimates. ALWAYS benchmark on the target Pi 5 before trusting them.
@@ -266,7 +285,9 @@ REID_DIR = OUTPUT_DIR / "reid"
 CAM_W, CAM_H = 1280, 720            # Native camera resolution (16:9)
 
 # --- TEACHER (50-90M parameters constraint)
-TEACHER_WEIGHTS = str(BASE_DIR / "yolo11x.pt")
+# Paths are overridable for portability: TEACHER_WEIGHTS / STUDENT_WEIGHTS env vars
+# (or the same CLI defaults) instead of hardcoded local locations.
+TEACHER_WEIGHTS = os.environ.get("TEACHER_WEIGHTS", str(BASE_DIR / "yolo11x.pt"))
 TEACHER_CKPT_OVERRIDE = None        # set a path here to force a specific teacher checkpoint
 TEACHER_CKPT = TEACHER_CKPT_OVERRIDE or str(Path(PROJECT_DIR) / RUN_NAME_TEACHER / "weights" / "best.pt")
 TEACHER_IMGSZ = 1280
@@ -277,7 +298,7 @@ TEACHER_BATCH = 2                   # global batch in DDP = 1/rank @1280 (2/rank
 TEACHER_SIGNATURE_VERSION = 3       # bump when the dataset/class logic changes -> forces a retrain
 
 # --- STUDENT (Runs on Raspberry Pi 5)
-STUDENT_WEIGHTS = str(BASE_DIR / "yolo11n.pt")
+STUDENT_WEIGHTS = os.environ.get("STUDENT_WEIGHTS", str(BASE_DIR / "yolo11n.pt"))
 IMGSZ = DEPLOY_IMGSZ
 EPOCHS = 200
 RECT_FINETUNE_EPOCHS = 20
@@ -286,8 +307,9 @@ STUDENT_LR0 = 0.01
 STUDENT_BATCH = STUDENT_BATCH_BY_PROFILE[DEPLOY_PROFILE]
 
 # --- DataLoader workers [C1]
-# Ultralytics uses `workers * 2` for the VALIDATION loader. On Windows every worker is a spawned process
-# with its own dataset copy + mosaic buffers, so keep these small to avoid RAM / page-file exhaustion.
+# Ultralytics uses `workers * 2` for the VALIDATION loader. Under DDP each worker is a
+# separate process with its own dataset copy + mosaic buffers, so keep these small to
+# avoid RAM exhaustion on the 14 GB worker nodes.
 STUDENT_WORKERS = 6
 TEACHER_WORKERS = 5
 
@@ -405,22 +427,153 @@ def free_gpu() -> None:
         pass
 
 
-def safe_val(model, batch: int, **kwargs):
-    import torch
-    # Standalone val() gathers stats over DDP whenever RANK != -1; make sure the group
-    # exists first (no-op if a train() already created it). Both ranks reach here at the
-    # same pipeline stage, so the init rendezvous is symmetric.
-    _ensure_process_group()
-    b = max(1, int(batch))
-    while True:
+class _ForceSingleRank:
+    """Temporarily force every loaded ultralytics module's RANK/LOCAL_RANK to -1.
+
+    Used for rank-0-only standalone validation/export while a DDP process
+    group still exists. LOCAL_RANK must be forced too: with one GPU per node all
+    ranks have LOCAL_RANK=0, so Ultralytics' torch_distributed_zero_first(0)
+    would otherwise run an unpaired dist.barrier() on rank 0 only (deadlocking
+    safe_val against followers). On exit, restore saved values and also fix
+    modules imported for the first time *inside* the context (they captured -1).
+    """
+
+    def __enter__(self):
+        import sys
+        import ultralytics.utils as _uu
+
+        self._orig = {a: int(getattr(_uu, a, -1)) for a in ("RANK", "LOCAL_RANK")}
+        self._saved = {}
+        for name, mod in list(sys.modules.items()):
+            if mod is not None and (name == "ultralytics" or name.startswith("ultralytics.")):
+                saved = {}
+                for attr in ("RANK", "LOCAL_RANK"):
+                    if hasattr(mod, attr):
+                        try:
+                            saved[attr] = getattr(mod, attr)
+                            setattr(mod, attr, -1)
+                        except Exception:
+                            saved.pop(attr, None)
+                if saved:
+                    self._saved[mod] = saved
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        import sys
+        for name, mod in list(sys.modules.items()):
+            if mod is None or not (name == "ultralytics" or name.startswith("ultralytics.")):
+                continue
+            saved = self._saved.get(mod, {})
+            for attr in ("RANK", "LOCAL_RANK"):
+                if attr in saved:
+                    try:
+                        setattr(mod, attr, saved[attr])
+                    except Exception:
+                        pass
+                elif hasattr(mod, attr):
+                    try:
+                        setattr(mod, attr, self._orig[attr])
+                    except Exception:
+                        pass
+        return False
+
+
+def _force_single_rank():
+    return _ForceSingleRank()
+
+
+def _wait_shared_file(path, timeout: float = 300.0, nonzero_only: bool = True):
+    """Wait (non-zero ranks) for a checkpoint on sshfs to become visible/stable."""
+    import time
+    p = Path(path)
+    if nonzero_only:
+        _d, _r, _w = _ddp_rank_world()
+        if _w <= 1 or _r == 0:
+            return p
+    deadline = time.time() + timeout
+    last_sz = -1
+    while time.time() < deadline:
         try:
-            return model.val(batch=b, **kwargs)
-        except torch.cuda.OutOfMemoryError:
-            free_gpu()
-            if b <= 1:
-                raise
-            b = max(1, b // 2)
-            print(f"[OOM] CUDA out of memory during validation - retrying with batch={b}")
+            if p.exists() and p.is_file():
+                sz = p.stat().st_size
+                if sz > 0 and sz == last_sz:
+                    return p
+                last_sz = sz
+        except OSError:
+            pass
+        time.sleep(1.0)
+    if not p.exists():
+        raise FileNotFoundError(f"[sshfs] timed out after {timeout:.0f}s waiting for {p}")
+    return p
+
+
+def _single_rank_val(model, batch: int, kwargs: dict):
+    """Run model.val() on rank 0 with all ultralytics RANK globals forced to -1.
+
+    RANK=-1 makes the validator build a full single-rank loader and use the
+    single-process gather_stats path, so no DDP collective can deadlock.
+    """
+    if model is None:
+        raise RuntimeError("_single_rank_val called with model=None on rank 0")
+    with _force_single_rank():
+        return model.val(batch=batch, **kwargs)
+
+
+def safe_val(model, batch: int, **kwargs):
+    """DDP-safe standalone validation.
+
+    Audit fixes H3/H7: only rank 0 runs the validator (single-rank path, so an
+    OOM can be retried locally without racing peers); the compact box metrics are
+    broadcast to every rank so quick_val_map/evaluate_all agree everywhere. If
+    rank 0 ultimately fails, the failure is broadcast so followers raise instead
+    of hanging forever in a barrier.
+    """
+    import traceback
+    import torch
+    _ensure_process_group()
+    dist, rank, world = _ddp_rank_world()
+    ddp = dist is not None and dist.is_initialized() and world > 1
+
+    if ddp and rank != 0:
+        dist.barrier()
+        obj = [None]
+        dist.broadcast_object_list(obj, src=0)
+        dist.barrier()
+        payload = obj[0] or {}
+        if isinstance(payload, dict) and payload.get("__error__"):
+            raise RuntimeError(f"[safe_val] rank 0 validation failed: {payload['__error__']}")
+        from types import SimpleNamespace
+        return SimpleNamespace(box=SimpleNamespace(**payload), results_dict=dict(payload), speed={})
+
+    b = max(1, int(batch))
+    res, err = None, None
+    try:
+        while True:
+            try:
+                res = _single_rank_val(model, b, kwargs)
+                break
+            except torch.cuda.OutOfMemoryError:
+                free_gpu()
+                if b <= 1:
+                    raise
+                b = max(1, b // 2)
+                print(f"[OOM] CUDA out of memory during validation - retrying with batch={b}", flush=True)
+    except Exception as e:
+        err = e
+        traceback.print_exc()
+
+    if ddp:
+        if err is None:
+            box = res.box
+            payload = dict(mp=float(box.mp), mr=float(box.mr), map50=float(box.map50), map=float(box.map))
+        else:
+            payload = {"__error__": f"{type(err).__name__}: {err}"}
+        dist.barrier()
+        dist.broadcast_object_list([payload], src=0)
+        dist.barrier()
+    if err is not None:
+        raise err
+    return res
 
 
 def estimate_decoded_bytes(images_dir) -> int:
@@ -529,6 +682,7 @@ def range_feasibility(verbose: bool = True) -> dict:
 
 # ====================================================================== DOWNLOAD
 def download_all() -> dict:
+    _dist, _rank, _world = _ddp_rank_world()
     folders = {}
     missing = []
 
@@ -551,6 +705,11 @@ def download_all() -> dict:
             missing.append(d)
 
     if missing:
+        if _world > 1 and _rank != 0:
+            # Only rank 0 downloads into the shared DATA_DIR; the other ranks
+            # wait for the merged YAML handshake in merge_datasets().
+            print(f"[DDP] rank {_rank}: skipping dataset download ({len(missing)} missing; rank 0 owns {DATA_DIR})")
+            return folders
         api_key = os.environ.get("ROBOFLOW_API_KEY") or ROBOFLOW_INFERENCE_API_KEY
         if not api_key:
             raise SystemExit("Set the ROBOFLOW_API_KEY environment variable first.")
@@ -668,7 +827,20 @@ def _to_box_parts(parts):
             return None
     except ValueError:
         return None
-    if vals[2] <= 0 or vals[3] <= 0 or not all(math.isfinite(v) for v in vals):
+    # Low audit: reject non-finite / out-of-image labels, not just degenerate dims.
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    cx, cy, w, h = vals
+    if w <= 0 or h <= 0 or w > 1.0 or h > 1.0:
+        return None
+    if cx < 0.0 or cx > 1.0 or cy < 0.0 or cy > 1.0:
+        return None
+    if cx - w / 2 < -0.05 or cy - h / 2 < -0.05 or cx + w / 2 > 1.05 or cy + h / 2 > 1.05:
+        return None
+    try:
+        if int(float(parts[0])) < 0:
+            return None
+    except (TypeError, ValueError):
         return None
     return out
 
@@ -748,6 +920,10 @@ def _slice_one_image(img_path: Path, img_dir: Path, lbl_dir: Path, remaining: in
 
 def generate_sahi_patches(img_dir: Path, lbl_dir: Path, max_ratio: float = SLICE_MAX_RATIO) -> int:
     """Patch budget is applied PER DATASET (tag = filename prefix before '__'), images visited randomly."""
+    _dist, _rank, _world = _ddp_rank_world()
+    if _world > 1 and _rank != 0:
+        print(f"[DDP] rank {_rank}: skipping SAHI patch generation (rank 0 owns the merged dataset)")
+        return 0
     rng = random.Random(42)
     groups = {}
     for p in sorted(img_dir.iterdir()):
@@ -809,8 +985,82 @@ def report_person_size_distribution(img_dir: Path, lbl_dir: Path, max_samples: i
                   f"<{MIN_DETECTABLE_PX}px: {s[3] * 100:4.1f}%   (n={s[0]})")
 
 
-def merge_datasets(folders: dict):
+def _run_token_path() -> Path:
+    return DATA_DIR.parent / "output" / "run_token"
+
+
+def _read_run_token():
+    """Token written by nidar_launch_cluster.sh before any rank starts (shared sshfs)."""
+    try:
+        t = _run_token_path().read_text().strip()
+        return t or None
+    except OSError:
+        return None
+
+
+def _wait_merged_dataset(folders: dict):
+    """Non-zero ranks: wait for rank 0's merge using a run-unique done marker.
+
+    Audit fix (Medium): the old handshake only checked data_merged.yaml mtime
+    stability, so a stale yaml from a previous launch could satisfy it. Rank 0
+    now writes output/run_token at launch (or a per-process token), removes
+    .merge_done, rebuilds, writes the yamls, and writes .merge_done == token
+    LAST. Workers require the exact token plus the yaml mtime >= token mtime.
+    """
+    import time
     out_dir = DATA_DIR / "merged"
+    merged_yaml = out_dir / "data_merged.yaml"
+    token_path = DATA_DIR / ".merge_token"
+    done_path = DATA_DIR / ".merge_done"
+    run_token = _read_run_token()
+    t_start = time.time()
+    deadline = t_start + 3600
+    print(f"[merge-wait] waiting for rank 0 merge (run_token={run_token or 'none'})...", flush=True)
+    while time.time() < deadline:
+        ok = False
+        try:
+            if merged_yaml.exists() and done_path.exists():
+                done = done_path.read_text().strip()
+                if run_token:
+                    ok = done == run_token
+                else:
+                    tok = token_path.read_text().strip() if token_path.exists() else ""
+                    ok = bool(tok) and done == tok and merged_yaml.stat().st_mtime >= token_path.stat().st_mtime - 1.0
+                if ok:
+                    ok = all((out_dir / f"data_test_{tag}.yaml").exists() for tag in folders)
+        except OSError:
+            ok = False
+        if ok:
+            break
+        time.sleep(2)
+    else:
+        raise RuntimeError(f"[merge-wait] timed out waiting for rank 0 merge ({merged_yaml})")
+    has_test = (out_dir / "test" / "images").exists()
+    per_source = []
+    for tag in folders:
+        y = out_dir / f"data_test_{tag}.yaml"
+        if y.exists():
+            per_source.append((tag, str(y)))
+    print("[merge-wait] merged dataset ready (token matched)", flush=True)
+    return str(merged_yaml), has_test, per_source
+
+
+def merge_datasets(folders: dict):
+    _dist, _rank, _world = _ddp_rank_world()
+    out_dir = DATA_DIR / "merged"
+    merged_yaml = out_dir / "data_merged.yaml"
+    if _world > 1 and _rank != 0:
+        return _wait_merged_dataset(folders)
+
+    # Rank 0: publish a unique merge token and clear the previous done marker
+    # BEFORE touching the merged dir, so workers can never accept stale files.
+    _tok = _read_run_token() or f"proc-{os.getpid()}-{int(__import__('time').time() * 1000)}"
+    try:
+        (DATA_DIR / ".merge_done").unlink(missing_ok=True)
+        (DATA_DIR / ".merge_token").write_text(_tok)
+    except OSError as e:
+        print(f"[merge] WARNING: could not write merge token: {e}")
+
     if out_dir.exists():
         shutil.rmtree(out_dir)
 
@@ -899,12 +1149,50 @@ def merge_datasets(folders: dict):
         y.write_text(yaml.safe_dump(c))
         per_source.append((tag, str(y)))
 
+    try:
+        (DATA_DIR / ".merge_done").write_text(_tok)
+        print(f"[merge] published done marker token={_tok}")
+    except OSError as e:
+        print(f"[merge] WARNING: could not write done marker: {e}")
     return str(merged_yaml), has_test, per_source
 
 
 # ====================================================================== HELPERS
 def count_params(module) -> int:
     return sum(p.numel() for p in module.parameters())
+
+
+def log_state_dict_transfer(model, weights_path, tag="student"):
+    """Log transferred vs skipped/shape-mismatched keys when loading pretrained weights.
+
+    Ultralytics' YOLO.load() only copies keys that exist with an identical shape; this
+    prints exactly what that means for the P2 student before the load happens.
+    """
+    try:
+        from ultralytics.nn.tasks import torch_safe_load
+        ckpt, _ = torch_safe_load(str(weights_path))
+        src = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else ckpt
+        src_sd = src.state_dict() if hasattr(src, "state_dict") else dict(src)
+        dst_sd = model.state_dict()
+    except Exception as e:
+        print(f"[{tag} load] could not inspect {weights_path}: {e}")
+        return
+    transferred, skipped, mismatched = 0, [], []
+    for k, v in src_sd.items():
+        if k not in dst_sd:
+            skipped.append(k)
+        elif tuple(dst_sd[k].shape) == tuple(v.shape):
+            transferred += 1
+        else:
+            mismatched.append(f"{k}: ckpt{tuple(v.shape)} -> model{tuple(dst_sd[k].shape)}")
+    print(f"[{tag} load] {Path(weights_path).name}: {transferred} keys transferable, "
+          f"{len(skipped)} absent in target, {len(mismatched)} shape-mismatched")
+    for line in mismatched[:10]:
+        print(f"[{tag} load]   shape mismatch {line}")
+    if len(mismatched) > 10:
+        print(f"[{tag} load]   ... {len(mismatched) - 10} more shape mismatches")
+    if skipped:
+        print(f"[{tag} load]   absent keys e.g.: {', '.join(skipped[:5])}")
 
 
 def link_or_copy(src: Path, dst: Path) -> None:
@@ -917,7 +1205,9 @@ def link_or_copy(src: Path, dst: Path) -> None:
 
 
 def letterbox_info(src_w=CAM_W, src_h=CAM_H, dst=DEPLOY_IMGSZ) -> dict:
-    H, W = dst
+    if isinstance(dst, (int, float)):
+        dst = (int(dst), int(dst))      # scalar imgsz (e.g. teacher 1280) -> square network input
+    H, W = int(dst[0]), int(dst[1])
     r = min(W / src_w, H / src_h)
     new_w, new_h = round(src_w * r), round(src_h * r)
     pad_w, pad_h = W - new_w, H - new_h
@@ -948,14 +1238,24 @@ def expected_candidates() -> int:
     return int(sum((H // s) * (W // s) for s in detect_strides()))
 
 
-def build_p2_student_yaml(base_weights: str = "yolo11n.pt") -> Path:
+def build_p2_student_yaml() -> Path:
     """
     Student graph (n-scale):  P2/4, P3/8, P4/16 (+ P5/32 when USE_P5_HEAD).
     Layer map:
       0-10  backbone (10 = C2PSA, feeds the top-down path and the P5 branch)
       13 = P4 td, 16 = P3 td, 19 = P2 out, 22 = P3 out, 25 = P4 out, 28 = P5 out (optional)
+
+    Pretrained weights are transferred by YOLO(...).load(STUDENT_WEIGHTS), not here.
     """
-    p2_yaml_path = BASE_DIR / "yolo11n_p2_person.yaml"
+    # Keep generated configs out of the source tree (Low audit): canonical file
+    # lives under OUTPUT_DIR on rank 0; other ranks use a local temp copy so
+    # they never depend on sshfs write/visibility of the shared file.
+    import tempfile
+    _dist, _rank, _world = _ddp_rank_world()
+    if _world > 1 and _rank != 0:
+        p2_yaml_path = Path(tempfile.gettempdir()) / f"nidar_yolo11n_p2_person_rank{_rank}.yaml"
+    else:
+        p2_yaml_path = OUTPUT_DIR / "yolo11n_p2_person.yaml"
     head = [
         [-1, 1, "nn.Upsample", ["None", 2, "nearest"]],   # 11
         [[-1, 6], 1, "Concat", [1]],                       # 12
@@ -1001,7 +1301,12 @@ def build_p2_student_yaml(base_weights: str = "yolo11n.pt") -> Path:
         ],
         "head": head,
     }
-    p2_yaml_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    _txt = yaml.safe_dump(cfg, sort_keys=False)
+    if not p2_yaml_path.exists() or p2_yaml_path.read_text() != _txt:
+        p2_yaml_path.parent.mkdir(parents=True, exist_ok=True)
+        _tmp = p2_yaml_path.with_name(f".{p2_yaml_path.name}.{os.getpid()}.tmp")
+        _tmp.write_text(_txt)
+        os.replace(_tmp, p2_yaml_path)
     return p2_yaml_path
 
 
@@ -1036,9 +1341,15 @@ def build_albumentations():
 
 def base_train_args(device, data, imgsz, epochs, batch, patience, lr0, close_mosaic, name,
                     is_student=False, cache=None):
-    train_imgsz = imgsz if isinstance(imgsz, (tuple, list)) else int(imgsz)   # keep (H, W) rectangular
+    # H1: ultralytics check_imgsz() collapses a (H, W) tuple to max(H, W) anyway
+    # (not always: max_dim=1 keeps only the max). Pass a scalar max side plus
+    # rect=True; rect batches then take the true 16:9 shape (e.g. 576x1024 for
+    # max_range) without a misleading rectangular tuple in args.yaml.
+    _rect = isinstance(imgsz, (tuple, list))
+    train_imgsz = int(max(imgsz)) if _rect else int(imgsz)
     cpu_cap = os.cpu_count() or 4
-    n_workers = max(1, min(STUDENT_WORKERS if is_student else TEACHER_WORKERS, cpu_cap))   # [C1]
+    # H4: STUDENT_WORKERS=0 means in-process loading; max(1, ...) used to clamp it to 1.
+    n_workers = max(0, min(STUDENT_WORKERS if is_student else TEACHER_WORKERS, cpu_cap))   # [C1]
     _cache_arg = cache if cache is not None else DATASET_CACHE
     if isinstance(_cache_arg, str) and _cache_arg.lower() == "off":
         _cache_arg = False            # stream originals from disk (+ OS page cache), no RAM/.npy cache
@@ -1046,7 +1357,7 @@ def base_train_args(device, data, imgsz, epochs, batch, patience, lr0, close_mos
     args = dict(
         data=data,
         imgsz=train_imgsz,
-        rect=isinstance(imgsz, (tuple, list)),
+        rect=_rect,
         epochs=epochs,
         batch=batch,
         nbs=64,
@@ -1095,6 +1406,16 @@ def base_train_args(device, data, imgsz, epochs, batch, patience, lr0, close_mos
         aug_list = build_albumentations()
         if aug_list:
             args["augmentations"] = aug_list
+    # Reconcile the rectangular input with the 16:9 camera: every resolution
+    # profile is derived from 1280x720, so a rect imgsz should need no padding.
+    # channels_last (NHWC) + rect is supported by Ultralytics; the dry-run smoke
+    # check exercises a forward/backward at this exact shape.
+    if isinstance(imgsz, (tuple, list)):
+        _lb = letterbox_info(dst=imgsz)
+        if not _lb["zero_padding"]:
+            print(f"[Resolution] WARNING: imgsz {tuple(int(x) for x in imgsz)} does not match the "
+                  f"{CAM_W}x{CAM_H} camera aspect - letterbox pads "
+                  f"{_lb['pad_left'] + _lb['pad_right']}x{_lb['pad_top'] + _lb['pad_bottom']} px")
     return args
 
 
@@ -1165,7 +1486,13 @@ def read_label_lines(p):
                 continue
             try:
                 vals = [float(v) for v in parts[1:5]]
-            except ValueError:
+                cid = int(float(parts[0]))
+            except (TypeError, ValueError):
+                continue
+            if cid < 0 or not all(math.isfinite(v) for v in vals):
+                continue
+            cx, cy, w, h = vals
+            if w <= 0 or h <= 0 or w > 1.0 or h > 1.0 or not (0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0):
                 continue
             lines.append(" ".join(parts[:5]))
             boxes.append(vals)
@@ -1216,7 +1543,7 @@ def build_distill_dataset(teacher, merged_yaml: str, device) -> str:
             verbose=False,
             augment=PSEUDO_TTA,
             batch=CH,
-            max_det=888,
+            max_det=PSEUDO_MAX_DET,
         )
         for (img, lbl, stem), r in zip(chunk, results):
             lines, gt_xywhn = read_label_lines(lbl)
@@ -1278,11 +1605,10 @@ DISTILL_WAIT_TIMEOUT_S = 6 * 3600     # how long a non-zero rank may wait for ra
 def _ddp_rank_world():
     """(dist module or None, rank, world_size) for this DDP job.
 
-    Prefers the live default process group; falls back to the RANK/WORLD_SIZE env set by
-    the launcher when no group exists yet (the --trust-teacher path never trained, so
-    _setup_ddp never ran). The env fallback still identifies rank 1 correctly, which is
-    what keeps it out of rank 0's distill build.
+    Prefers the live default process group; falls back to RANK/WORLD_SIZE env
+    when no group exists yet.
     """
+    _d = None
     try:
         import torch.distributed as _d
         if _d.is_available() and _d.is_initialized():
@@ -1298,14 +1624,11 @@ def _ddp_rank_world():
 
 
 def _ensure_process_group():
-    """Initialize the default process group if the launcher's env says multi-rank.
+    """Initialize the default process group from env (device_id + explicit timeout).
 
-    Ultralytics' standalone validator calls dist.get_world_size()/gather_object()
-    whenever RANK != -1 (derived from WORLD_SIZE env), so model.val() crashes with
-    'Default process group has not been initialized' if no train() ran first in this
-    process (e.g. --trust-teacher skipping teacher training). Init it here from the
-    same env the trainer would use; cluster_launch then reuses this group for the
-    student train() instead of re-initializing.
+    Audit fix H7: pass device_id for NCCL, use NCCL_TIMEOUT_S for the PG timeout
+    (not only the env), set the CUDA device, and barrier after init so every rank
+    starts from the same point.
     """
     import torch.distributed as dist
 
@@ -1314,19 +1637,45 @@ def _ensure_process_group():
     try:
         world = int(os.environ.get("WORLD_SIZE", "1"))
         rank = int(os.environ.get("RANK", "0"))
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         timeout_s = int(os.environ.get("NCCL_TIMEOUT_S", "10800"))
     except ValueError:
+        print("[DDP] invalid RANK/WORLD_SIZE/LOCAL_RANK environment - running single-rank")
         return None
     if world <= 1:
         return None
+    if not (0 <= rank < world):
+        raise SystemExit(f"[DDP] invalid rank {rank} for world size {world}")
     import torch
     from datetime import timedelta
 
     backend = "nccl" if torch.cuda.is_available() else "gloo"
-    print(f"[DDP] initializing default process group (backend={backend}, rank={rank}/{world}) "
-          f"for standalone validation...")
-    dist.init_process_group(backend=backend, rank=rank, world_size=world,
-                            timeout=timedelta(seconds=timeout_s))
+    print(f"[DDP] initializing default process group (backend={backend}, rank={rank}/{world}, "
+          f"timeout={timeout_s}s)...", flush=True)
+    kwargs = dict(backend=backend, rank=rank, world_size=world, timeout=timedelta(seconds=timeout_s))
+    if backend == "nccl" and torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
+        kwargs["device_id"] = torch.device("cuda", local_rank)
+    created = False
+    try:
+        dist.init_process_group(**kwargs)
+        created = True
+    except TypeError:
+        # older torch without device_id
+        kwargs.pop("device_id", None)
+        try:
+            dist.init_process_group(**kwargs)
+            created = True
+        except ValueError as e:
+            if not dist.is_initialized():
+                raise
+            print(f"[DDP] process group already initialized, reusing it ({e})")
+    except ValueError as e:
+        if not dist.is_initialized():
+            raise
+        print(f"[DDP] process group already initialized, reusing it ({e})")
+    if created and dist.is_initialized():
+        dist.barrier()
     return dist
 
 
@@ -1345,6 +1694,22 @@ def build_distill_once(teacher, merged_yaml: str, device) -> str:
     yaml_path = distill_dir / "data_distill.yaml"
     marker = distill_dir / ".build_done"
     dist, rank, world = _ddp_rank_world()
+
+    # Ablation: no offline pseudo-labels -> train on the merged GT set. Every rank
+    # takes this branch, so there is no rank handshake and no deadlock risk.
+    if not ENABLE_PSEUDO_LABELS:
+        cfg = yaml.safe_load(Path(merged_yaml).read_text())
+        merged_dir = Path(cfg["path"])
+        cfg["train"] = str((merged_dir / "train" / "images").resolve())
+        cfg["val"] = str((merged_dir / "valid" / "images").resolve())
+        if "test" in cfg:
+            cfg["test"] = str((merged_dir / "test" / "images").resolve())
+        distill_dir.mkdir(parents=True, exist_ok=True)
+        gt_yaml = distill_dir / "data_gt_only.yaml"
+        gt_yaml.write_text(yaml.safe_dump(cfg))
+        print(f"[Distill] --no-pseudo: GT-only training set (no teacher pseudo-labels) -> {gt_yaml}")
+        return str(gt_yaml)
+
     if world <= 1:
         return build_distill_dataset(teacher, merged_yaml, device)
 
@@ -1539,24 +1904,70 @@ def detect_kd_layer_pairs(student_model, teacher_model, kd_scale: float = 1.0, v
     return pairs, meta
 
 
-def _head_to_scale_maps(p):
-    """Ultralytics Detect output -> list of per-scale [B, 4*reg_max+nc, H, W] tensors."""
+def kd_scale_factor(batch_size: int, every_n: int = None) -> float:
+    """Loss scale for cadence-skipped KD: ``batch_size * max(1, KD_EVERY_N_BATCHES)``.
+
+    Online KD runs on 1 of every N batches (``KD_EVERY_N_BATCHES``). Multiplying
+    the per-batch KD loss by N keeps the expected KD contribution per optimizer
+    step identical to N=1; the ``batch_size`` factor preserves the Ultralytics
+    "sum over the batch" loss convention (the GT loss is also summed over the
+    batch). With N=1 this reduces exactly to ``batch_size`` (old behaviour).
+    """
+    n = max(1, int(KD_EVERY_N_BATCHES if every_n is None else every_n))
+    return float(batch_size) * float(n)
+
+
+_HEAD_FAIL_SEEN = set()
+
+
+def _head_to_scale_maps(p, strict=False):
+    """Ultralytics Detect output -> list of per-scale [B, 4*reg_max+nc, H, W] tensors.
+
+    On an unknown output format this raises (strict=True) or returns None
+    (strict=False) with a structured log line - never a silent fallback.
+    """
     import torch
+
+    def _fail(reason):
+        msg = f"[Online KD][head] {reason}: type={type(p).__name__}"
+        if isinstance(p, dict):
+            msg += f", keys={sorted(p)}"
+        elif isinstance(p, (list, tuple)):
+            msg += ", elems=[" + ", ".join(
+                f"{type(t).__name__}{tuple(t.shape) if torch.is_tensor(t) else ''}" for t in p) + "]"
+        elif torch.is_tensor(p):
+            msg += f", shape={tuple(p.shape)}"
+        if strict:
+            raise AssertionError(msg)
+        if reason not in _HEAD_FAIL_SEEN:
+            _HEAD_FAIL_SEEN.add(reason)
+            print(msg + " -> head distillation skipped (identical warnings suppressed)")
+        return None
+
     if isinstance(p, dict):
+        # End-to-end Detect heads return {"one2many": {...}, "one2one": {...}} in
+        # training. Distill the main one-to-many branch (boxes/scores/feats).
+        if "one2many" in p or "one2one" in p:
+            sub = p.get("one2many") or p.get("one2one")
+            if isinstance(sub, dict):
+                return _head_to_scale_maps(sub, strict=strict)
+            return _fail("end2end head output has no one2many/one2one dict")
         boxes, scores, feats = p.get("boxes"), p.get("scores"), p.get("feats")
         if boxes is None or scores is None or feats is None:
-            return None
+            return _fail("dict head output missing boxes/scores/feats")
         sizes = [int(f.shape[2] * f.shape[3]) for f in feats]
         cat = torch.cat([boxes, scores], dim=1)
         if cat.shape[-1] != sum(sizes):
-            return None
-        return [
+            return _fail(f"box/score width {cat.shape[-1]} != sum(feat cells) {sum(sizes)}")
+        maps = [
             c.reshape(c.shape[0], c.shape[1], f.shape[2], f.shape[3])
             for c, f in zip(cat.split(sizes, dim=2), feats)
         ]
+        assert all(m.dim() == 4 for m in maps), "[Online KD][head] non-4D scale map"
+        return maps
     if isinstance(p, (list, tuple)) and len(p) > 0 and all(torch.is_tensor(t) and t.dim() == 4 for t in p):
         return list(p)
-    return None
+    return _fail("unrecognised Detect head output format")
 
 
 def _resample_map(x, size, reduce="avg"):
@@ -1596,6 +2007,152 @@ def _unwrap_ddp(model):
     submodules still fire when DDP forwards through it.
     """
     return getattr(model, "module", model)
+
+
+def _probe_kd_channels(s_model, t_model, layer_pairs, device, imgsz, kd_scale):
+    """One no-grad forward of both models to measure channel counts for the CWD aligner.
+
+    Runs under eval() so BatchNorm statistics are untouched, and removes every hook
+    in a finally block with explicit logging.
+    """
+    import torch
+
+    h, w = (imgsz if isinstance(imgsz, (tuple, list)) else (int(imgsz), int(imgsz)))
+    h, w = int(h), int(w)
+    s_ch, t_ch, handles = {}, {}, []
+    try:
+        for s_idx, _ in layer_pairs:
+            handles.append(s_model.model[s_idx].register_forward_hook(
+                lambda m, i, o, k=s_idx: s_ch.__setitem__(k, int(o.shape[1]))))
+        for t_idx in sorted({t for _, t in layer_pairs}):
+            handles.append(t_model.model[t_idx].register_forward_hook(
+                lambda m, i, o, k=t_idx: t_ch.__setitem__(k, int(o.shape[1]))))
+        kh = max(32, int(round(h * kd_scale / 32.0) * 32))
+        kw = max(32, int(round(w * kd_scale / 32.0) * 32))
+        was_training = s_model.training
+        s_model.eval()
+        t_model.eval()
+        with torch.no_grad():
+            s_model(torch.zeros(1, 3, h, w, device=device))
+            t_model(torch.zeros(1, 3, kh, kw, device=device))
+        if was_training:
+            s_model.train()
+    except Exception as e:
+        print(f"[Online KD][setup] channel probe failed: {e}")
+        return None, None
+    finally:
+        for hk in handles:
+            try:
+                hk.remove()
+            except Exception as e:
+                print(f"[Online KD][hooks] probe hook removal failed: {e}")
+    return [s_ch.get(s) for s, _ in layer_pairs], [t_ch.get(t) for _, t in layer_pairs]
+
+
+def _add_kd_to_loss_vector(gt_loss, kd_total):
+    """Add a scalar KD term to ONE component of the 3-vector detection loss.
+
+    Audit fix H6: Ultralytics' v8DetectionLoss returns [box, cls, dfl]*batch and
+    the trainer does ``self.loss = loss.sum()``. Adding a scalar to the whole
+    vector (``gt_loss + kd_total``) broadcasts it to all three components and
+    the later .sum() triple-counts it. Keep the GT semantics and add KD once.
+    """
+    import torch
+    if torch.is_tensor(gt_loss) and gt_loss.dim() == 1 and gt_loss.numel() == 3:
+        return torch.cat([gt_loss[:1] + kd_total, gt_loss[1:]], dim=0)
+    return gt_loss + kd_total
+
+
+def _optimizer_step_with_extra(trainer, extra_params):
+    """optimizer_step including the CWD aligner parameters.
+
+    The aligner lives outside the trainer model/EMA, so:
+      - its grads are not reduced by the outer DDP reducer: all-reduce AVG here
+        (matching DDP's gradient averaging, with the trainer's world_size loss
+        scaling already applied before backward);
+      - clip_grad_norm_ must include it (else it can diverge freely).
+    """
+    import torch
+    import torch.distributed as dist
+
+    params = list(extra_params)
+    ddp = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    trainer.scaler.unscale_(trainer.optimizer)
+    if ddp and params:
+        try:
+            dev = trainer.device
+            has = torch.tensor([1 if any(p.grad is not None for p in params) else 0],
+                               dtype=torch.int32, device=dev)
+            dist.all_reduce(has, op=dist.ReduceOp.MAX)
+            if int(has.item()) > 0:
+                world = dist.get_world_size()
+                for p in params:
+                    g = p.grad if p.grad is not None else torch.zeros_like(p)
+                    dist.all_reduce(g, op=dist.ReduceOp.SUM)
+                    g.div_(world)
+                    p.grad = g
+        except Exception as e:
+            print(f"[Online KD][opt] aligner gradient sync failed: {e}")
+            raise
+    all_params = list(trainer.model.parameters()) + params
+    torch.nn.utils.clip_grad_norm_(all_params, max_norm=10.0)
+    trainer.scaler.step(trainer.optimizer)
+    trainer.scaler.update()
+    trainer.optimizer.zero_grad()
+    if getattr(trainer, "ema", None):
+        trainer.ema.update(trainer.model)
+
+
+def _cluster_symmetry_payload(extra=None):
+    payload = {
+        "deploy_profile": str(DEPLOY_PROFILE),
+        "deploy_imgsz": [int(x) for x in DEPLOY_IMGSZ],
+        "camera_mode": str(CAMERA_MODE),
+        "student_batch": int(STUDENT_BATCH),
+        "teacher_batch": int(os.environ.get("TEACHER_BATCH_OVERRIDE", TEACHER_BATCH)),
+        "teacher_imgsz": int(os.environ.get("TEACHER_IMGSZ_OVERRIDE", TEACHER_IMGSZ)),
+        "teacher_epochs": int(TEACHER_EPOCHS),
+        "student_epochs": int(EPOCHS),
+        "kd_enabled": bool(ENABLE_ONLINE_KD),
+        "kd_chunk": int(KD_TEACHER_CHUNK),
+        "kd_every": int(KD_EVERY_N_BATCHES),
+        "kd_teacher_imgsz": None if KD_TEACHER_IMGSZ is None else int(KD_TEACHER_IMGSZ),
+        "kd_lambda_cwd": float(KD_LAMBDA_CWD),
+        "kd_lambda_logit": float(KD_LAMBDA_LOGIT),
+        "kd_lambda_dfl": float(KD_LAMBDA_DFL),
+        "kd_tau": float(KD_TAU),
+        "kd_warmup_epochs": float(KD_WARMUP_EPOCHS),
+        "kd_p2_from_teacher_p3": bool(KD_P2_FROM_TEACHER_P3),
+        "pseudo_labels": bool(ENABLE_PSEUDO_LABELS),
+        "sahi_slicing": bool(ENABLE_SAHI_SLICING),
+        "rect_finetune": bool(ENABLE_RECT_FINETUNE),
+        "rect_finetune_epochs": int(RECT_FINETUNE_EPOCHS),
+        "eval_teacher": bool(EVAL_TEACHER),
+        "custom_p2_student": bool(USE_CUSTOM_P2_STUDENT),
+        "use_p5_head": bool(USE_P5_HEAD),
+        "overfit_stop": bool(ENABLE_OVERFIT_STOP),
+        "dataset_cache": str(DATASET_CACHE),
+        "seed": 42,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def _assert_cluster_config_symmetry(stage: str = "startup", extra=None):
+    dist, rank, world = _ddp_rank_world()
+    if dist is None or not dist.is_initialized() or world <= 1:
+        return
+    payload = _cluster_symmetry_payload(extra)
+    gathered = [None] * world
+    dist.all_gather_object(gathered, payload)
+    base = gathered[0]
+    if any(g != base for g in gathered[1:]):
+        keys = sorted({k for g in gathered for k in g})
+        diffs = {k: [g.get(k) for g in gathered] for k in keys
+                 if len({repr(g.get(k)) for g in gathered}) > 1}
+        raise RuntimeError(f"[DDP] cluster config asymmetry at {stage} across ranks: {diffs}")
+    print(f"[DDP] config symmetry OK at {stage}: {len(payload)} keys identical across {world} ranks")
 
 
 def build_online_kd_callbacks(teacher_pt: Path):
@@ -1649,6 +2206,7 @@ def build_online_kd_callbacks(teacher_pt: Path):
             self.s_handles = []
             self._aligner_registered = False
             self._warned_head = False
+            self._warned_aligner = False
 
         def __deepcopy__(self, memo):
             return None
@@ -1665,28 +2223,91 @@ def build_online_kd_callbacks(teacher_pt: Path):
 
         def remove_student_hooks(self):
             for h in self.s_handles:
-                h.remove()
+                try:
+                    h.remove()
+                except Exception as e:
+                    print(f"[Online KD][hooks] student hook removal failed: {e}")
             self.s_handles.clear()
 
-        def _register_aligner_params(self, device):
-            if self._aligner_registered:
+        def broadcast_aligner_from_rank0(self):
+            if self.cwd_aligner is None:
+                return
+            dist, rank, world = _ddp_rank_world()
+            if dist is None or not dist.is_initialized() or world <= 1:
+                return
+            try:
+                for p in self.cwd_aligner.parameters():
+                    dist.broadcast(p.data, src=0)
+                for b in self.cwd_aligner.buffers():
+                    dist.broadcast(b.data, src=0)
+                print("[Online KD][setup] CWD aligner weights broadcast from rank 0")
+            except Exception as e:
+                print(f"[Online KD][setup] WARNING: aligner broadcast failed: {e}")
+
+        def save_aligner_state(self, path):
+            if self.cwd_aligner is None:
+                return
+            import torch
+            path = Path(path)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                torch.save(self.cwd_aligner.state_dict(), tmp)
+                os.replace(tmp, path)
+            except Exception as e:
+                print(f"[Online KD][ckpt] could not save aligner state to {path}: {e}")
+
+        def load_aligner_state(self, path):
+            if self.cwd_aligner is None:
+                return False
+            import torch
+            path = Path(path)
+            if not path.exists():
+                return False
+            try:
+                state = torch.load(str(path), map_location="cpu", weights_only=True)
+                self.cwd_aligner.load_state_dict(state)
+                print(f"[Online KD][ckpt] restored CWD aligner state from {path}")
+                return True
+            except Exception as e:
+                print(f"[Online KD][ckpt] WARNING: could not load aligner state from {path}: {e}")
+                return False
+
+        def register_aligner_params(self):
+            """Register the CWD aligner with optimizer/scheduler ONCE, before training.
+
+            Called from the on_train_start setup callback - never from __call__ -
+            so there is no lazy mid-training param-group surgery.
+            """
+            if self._aligner_registered or self.cwd_aligner is None:
                 return
             tr = self.trainer_ref
             opt = getattr(tr, "optimizer", None)
             if opt is None:
+                print("[Online KD][setup] WARNING: no optimizer at on_train_start - "
+                      "CWD aligner params NOT registered (CWD will run with frozen projectors)")
                 return
+            params = list(self.cwd_aligner.parameters())
             lr_k = float(tr.args.lr0)
             opt.add_param_group({
-                "params": list(self.cwd_aligner.parameters()),
+                "params": params,
                 "lr": lr_k,
                 "initial_lr": lr_k,
                 "weight_decay": 0.0,
             })
             sch, lf = getattr(tr, "scheduler", None), getattr(tr, "lf", None)
-            if sch is not None and lf is not None and hasattr(sch, "lr_lambdas") and hasattr(sch, "base_lrs"):
-                sch.lr_lambdas.append(lf)
-                sch.base_lrs.append(lr_k)
+            try:
+                if sch is not None and lf is not None and hasattr(sch, "lr_lambdas") and hasattr(sch, "base_lrs"):
+                    sch.lr_lambdas.append(lf)
+                    sch.base_lrs.append(lr_k)
+            except Exception as e:
+                print(f"[Online KD][setup] scheduler registration failed: {e}")
+            tr._cluster_optimizer_step_impl = lambda trainer, _p=params: _optimizer_step_with_extra(trainer, _p)
+            if getattr(type(tr).optimizer_step, "__name__", "") != "_opt_step_counted":
+                tr.optimizer_step = lambda _p=params: _optimizer_step_with_extra(tr, _p)
             self._aligner_registered = True
+            print(f"[Online KD][setup] CWD aligner registered: "
+                  f"{sum(p.numel() for p in params)} params, lr={lr_k:g}")
 
         def _run_teacher(self, imgs):
             """Teacher forward at its native scale, micro-batched. Returns (feature dict, head maps)."""
@@ -1719,64 +2340,59 @@ def build_online_kd_callbacks(teacher_pt: Path):
                             lst.append(mp.detach())
             finally:
                 for h in handles:
-                    h.remove()
-            feats = {k: torch.cat(v, 0) for k, v in acc_f.items()}
-            heads = None if acc_h is None else [torch.cat(v, 0) for v in acc_h]
+                    try:
+                        h.remove()
+                    except Exception as e:
+                        print(f"[Online KD][hooks] teacher hook removal failed: {e}")
+            feats = {k: torch.cat(v, 0) for k, v in acc_f.items()} if acc_f else {}
+            heads = None if acc_h is None or not acc_h else [torch.cat(v, 0) for v in acc_h]
             return feats, heads
 
         def __call__(self, preds, batch):
-            gt_loss, loss_items = self.base_criterion(preds, batch)
-
-            def _skip():
+            # Audit fix (Low): always remove per-batch hooks on ANY exception path.
+            try:
+                return self._call_impl(preds, batch)
+            finally:
                 self.remove_student_hooks()
                 self.s_feats.clear()
-                return gt_loss, loss_items
 
+        def _call_impl(self, preds, batch):
+            gt_loss, loss_items = self.base_criterion(preds, batch)
             if not self.student_model.training:
-                return _skip()
+                return gt_loss, loss_items
             self.calls += 1
             if self.kd_disabled or (self.calls % max(1, int(KD_EVERY_N_BATCHES)) != 0):
-                return _skip()
+                return gt_loss, loss_items
 
             imgs = batch["img"]
             batch_size = imgs.shape[0]
             device = imgs.device
-
-            t_feats, t_head = None, None
-            while True:
-                try:
-                    t_feats, t_head = self._run_teacher(imgs)
-                    break
-                except torch.cuda.OutOfMemoryError:
-                    free_gpu()
-                    if self.chunk > 1:
-                        self.chunk = 1
-                        print("[Online KD] teacher OOM -> teacher micro-batch reduced to 1")
-                        continue
-                    self.kd_disabled = True
-                    print("[Online KD] teacher OOM even at micro-batch 1 -> KD DISABLED for the rest of "
-                          "training. Lower KD_TEACHER_IMGSZ (e.g. 1024) and re-run.")
-                    break
-            self.remove_student_hooks()
-            if self.kd_disabled:
-                return _skip()
-
+            local_ok = True
+            kd_total = None
             try:
+                t_feats, t_head = None, None
+                while True:
+                    try:
+                        t_feats, t_head = self._run_teacher(imgs)
+                        break
+                    except torch.cuda.OutOfMemoryError:
+                        free_gpu()
+                        if self.chunk > 1:
+                            self.chunk = 1
+                            print("[Online KD] teacher OOM -> teacher micro-batch reduced to 1")
+                            continue
+                        raise
+
                 # Gather paired features in self.layer_pairs order
                 paired_s, paired_t = [], []
                 for s_idx, t_idx in self.layer_pairs:
                     if s_idx in self.s_feats and t_idx in t_feats:
                         paired_s.append(self.s_feats[s_idx])
                         paired_t.append(t_feats[t_idx])
-                self.s_feats.clear()
 
-                if self.cwd_aligner is None and paired_s and len(paired_s) == len(paired_t):
-                    self.cwd_aligner = CWDFeatureAligner(
-                        [f.shape[1] for f in paired_s],
-                        [f.shape[1] for f in paired_t],
-                        tau=KD_TAU,
-                    ).to(device)
-                    self._register_aligner_params(device)
+                if self.cwd_aligner is None and not self._warned_aligner:
+                    print("[Online KD] WARNING: CWD aligner was not built at setup - feature loss disabled")
+                    self._warned_aligner = True
 
                 epoch = getattr(self.trainer_ref, "epoch", 0)
                 warmup = min(1.0, float(epoch + 1) / float(max(1, KD_WARMUP_EPOCHS)))
@@ -1786,7 +2402,7 @@ def build_online_kd_callbacks(teacher_pt: Path):
                 if self.cwd_aligner is not None and paired_s and len(paired_s) == len(paired_t):
                     loss_cwd = self.cwd_aligner(paired_s, paired_t) * KD_LAMBDA_CWD * warmup
 
-                # ---- 2. Head BCKD + DFL (pairs from effective-stride matching; teacher maps resampled) ----
+                # ---- 2. Head BCKD + DFL ----
                 loss_bckd = torch.tensor(0.0, device=device)
                 loss_dfl_kd = torch.tensor(0.0, device=device)
                 s_head = _head_to_scale_maps(preds[1] if isinstance(preds, tuple) else preds)
@@ -1836,20 +2452,52 @@ def build_online_kd_callbacks(teacher_pt: Path):
                         print("[Online KD] WARNING: no usable head scale pairs - head logit/DFL distillation skipped.")
                         self._warned_head = True
 
-                # KD runs on every Nth batch only: scale up so the average KD strength is unchanged
-                kd_total = (loss_cwd + loss_bckd + loss_dfl_kd) * batch_size
-                return gt_loss + kd_total, loss_items
+                # KD runs on every Nth batch only: scale by cadence (see kd_scale_factor).
+                kd_total = (loss_cwd + loss_bckd + loss_dfl_kd) * kd_scale_factor(batch_size)
             except torch.cuda.OutOfMemoryError:
                 free_gpu()
+                local_ok = False
+
+            # Coordinate OOM disable across ranks: an asymmetric kd_disabled changes
+            # the backward graph / collective sequence and deadlocks DDP.
+            dist, rank, world = _ddp_rank_world()
+            if dist is not None and dist.is_initialized() and world > 1:
+                try:
+                    flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=device)
+                    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+                    all_ok = bool(int(flag.item()))
+                except Exception as e:
+                    print(f"[Online KD] OOM flag all_reduce failed: {e}")
+                    all_ok = False
+            else:
+                all_ok = local_ok
+            if not all_ok:
                 self.kd_disabled = True
-                print("[Online KD] CUDA OOM in KD loss -> KD DISABLED for the rest of training (GT loss continues).")
-                self.remove_student_hooks()
-                self.s_feats.clear()
+                print("[Online KD] CUDA OOM in KD loss (coordinated across ranks) -> KD DISABLED "
+                      "for the rest of training (GT loss continues).")
                 return gt_loss, loss_items
+            if kd_total is None:
+                return gt_loss, loss_items
+            return _add_kd_to_loss_vector(gt_loss, kd_total), loss_items
 
     state = {"criterion": None}
 
     def on_pretrain_routine_end(trainer):
+        # Enforce identical KD/train config on every rank before building the engine.
+        try:
+            train_sz = trainer.args.imgsz
+            train_sz = int(max(train_sz) if isinstance(train_sz, (list, tuple)) else train_sz)
+            _assert_cluster_config_symmetry("kd-setup", {
+                "trainer_imgsz": train_sz,
+                "trainer_batch": int(trainer.batch_size),
+                "trainer_epochs": int(trainer.epochs),
+                "resume": bool(getattr(trainer, "resume", False)),
+            })
+        except RuntimeError:
+            raise
+        except Exception as e:
+            print(f"[Online KD] config symmetry check skipped/failed: {e}")
+        _wait_shared_file(teacher_pt)
         print(f"\n[Online KD] Loading frozen teacher '{teacher_pt.name}'...")
         t_yolo = YOLO(str(teacher_pt))
         t_model = t_yolo.model.to(trainer.device).eval()
@@ -1871,9 +2519,33 @@ def build_online_kd_callbacks(teacher_pt: Path):
 
         base_crit = s_model.init_criterion()
         kd_crit = DistillationCriterion(base_crit, s_model, t_model, trainer, layer_pairs, meta, kd_scale)
+        # Build the CWD aligner NOW (setup phase) instead of lazily on the first
+        # training batch - its parameters are registered with the optimizer in
+        # on_train_start, before any training step.
+        s_ch, t_ch = _probe_kd_channels(s_model, t_model, layer_pairs, trainer.device,
+                                       trainer.args.imgsz, kd_scale)
+        if s_ch and t_ch and all(c is not None for c in list(s_ch) + list(t_ch)):
+            kd_crit.cwd_aligner = CWDFeatureAligner(s_ch, t_ch, tau=KD_TAU).to(trainer.device)
+            print(f"[Online KD] CWD aligner built at setup: {len(s_ch)} projector(s), "
+                  f"{sum(p.numel() for p in kd_crit.cwd_aligner.parameters())} params")
+        else:
+            print("[Online KD] WARNING: channel probe failed - CWD feature loss will be disabled")
+        # Sync initial aligner weights from rank 0; on resume also restore state.
+        aligner_ckpt = Path(trainer.save_dir) / "weights" / "kd_aligner.pt"
+        if getattr(trainer, "resume", False):
+            _d, _r, _w = _ddp_rank_world()
+            if _w <= 1 or _r == 0:
+                kd_crit.load_aligner_state(aligner_ckpt)
+        kd_crit.broadcast_aligner_from_rank0()
         s_model.criterion = kd_crit
         state["criterion"] = kd_crit
+        state["aligner_ckpt"] = aligner_ckpt
         print(f"[Online KD] Engine attached with {len(layer_pairs)} feature-pair(s).")
+
+    def on_train_start(trainer):
+        # Setup phase: optimizer and scheduler exist, training has not stepped yet.
+        if state["criterion"] is not None:
+            state["criterion"].register_aligner_params()
 
     def on_train_batch_start(trainer):
         if state["criterion"] is not None:
@@ -1883,16 +2555,27 @@ def build_online_kd_callbacks(teacher_pt: Path):
         if state["criterion"] is not None:
             state["criterion"].remove_student_hooks()
 
+    def on_model_save(trainer):
+        # Rank 0 saves checkpoints; persist the out-of-model CWD aligner state too.
+        crit = state["criterion"]
+        if crit is not None:
+            path = Path(trainer.save_dir) / "weights" / "kd_aligner.pt"
+            crit.save_aligner_state(path)
+
     def on_train_end(trainer):
-        if state["criterion"] is not None:
-            state["criterion"].remove_student_hooks()
+        crit = state["criterion"]
+        if crit is not None:
+            crit.remove_student_hooks()
+            crit.save_aligner_state(Path(trainer.save_dir) / "weights" / "kd_aligner.pt")
             _unwrap_ddp(trainer.model).criterion = None
             state["criterion"] = None
 
     return {
         "on_pretrain_routine_end": on_pretrain_routine_end,
+        "on_train_start": on_train_start,
         "on_train_batch_start": on_train_batch_start,
         "on_train_batch_end": on_train_batch_end,
+        "on_model_save": on_model_save,
         "on_train_end": on_train_end,
     }
 
@@ -2028,7 +2711,7 @@ def compute_recall_breakdown(weights_path: Path, data_yaml: str, imgsz, crowd_mi
         gt_px = np.sqrt((gt_b[:, 2] * iw) * (gt_b[:, 3] * ih)) * r      # box "size" at network input
 
         res = model.predict(
-            str(img_p), imgsz=imgsz, conf=0.25, iou=0.55, verbose=False, max_det=800,
+            str(img_p), imgsz=imgsz, conf=0.25, iou=0.55, verbose=False, max_det=PSEUDO_MAX_DET,
             **precision_kwargs(use_half),
         )[0]
         pred_b = res.boxes.xywhn.cpu().numpy() if len(res.boxes) else np.zeros((0, 4), np.float32)
@@ -2106,12 +2789,27 @@ def evaluate_all(weights, label, imgsz, data_yaml, has_test, per_source, val_bat
     from ultralytics import YOLO
     use_half = torch.cuda.is_available()
     eval_rect = isinstance(imgsz, (tuple, list))
-    val_sz = imgsz                                 # rect deployments already carry (H, W) -> use as-is
+    # H1: check_imgsz() takes max_dim=1 for tuples and silently becomes square;
+    # pass a scalar max side + rect=True (the true deploy box is still enforced
+    # by DEPLOY_IMGSZ in compute_recall_breakdown / export / Pi config).
+    val_sz = int(max(imgsz)) if eval_rect else int(imgsz)
 
-    breakdown = compute_recall_breakdown(Path(weights), data_yaml, imgsz)
-    free_gpu()
+    dist, rank, world = _ddp_rank_world()
+    ddp = dist is not None and dist.is_initialized() and world > 1
+    if ddp:
+        if rank == 0:
+            breakdown = compute_recall_breakdown(Path(weights), data_yaml, imgsz)
+            _obj = [breakdown]
+        else:
+            _obj = [None]
+        free_gpu()
+        dist.broadcast_object_list(_obj, src=0)
+        breakdown = _obj[0] or {}
+    else:
+        breakdown = compute_recall_breakdown(Path(weights), data_yaml, imgsz)
+        free_gpu()
 
-    m = YOLO(str(weights))
+    m = YOLO(str(weights)) if not (ddp and rank != 0) else None
     # [C1] workers=2 for standalone validation (Ultralytics doubles it) - keeps Windows RAM in check
     common = dict(imgsz=val_sz, rect=eval_rect, verbose=False, workers=2, **precision_kwargs(use_half))
     res = {
@@ -2143,12 +2841,19 @@ def quick_val_map(weights, data_yaml) -> float:
     """mAP@0.5:0.95 on the merged validation split at deploy size (used to pick the better checkpoint)."""
     import torch
     from ultralytics import YOLO
-    m = YOLO(str(weights))
+    dist, rank, world = _ddp_rank_world()
+    ddp = dist is not None and dist.is_initialized() and world > 1
+    # Non-zero ranks only participate in the collective broadcast inside safe_val;
+    # they do not need to instantiate the model (and the checkpoint path may not be
+    # visible on sshfs yet when rank 0 has just written it).
+    m = YOLO(str(weights)) if not (ddp and rank != 0) else None
     r = safe_val(
-        m, STUDENT_VAL_BATCH, data=data_yaml, split="val", imgsz=DEPLOY_IMGSZ, rect=True,
+        m, STUDENT_VAL_BATCH, data=data_yaml, split="val",
+        imgsz=int(max(DEPLOY_IMGSZ)), rect=True,
         verbose=False, workers=2, **precision_kwargs(torch.cuda.is_available()),
     )
-    del m
+    if m is not None:
+        del m
     free_gpu()
     return float(r.box.map)
 
@@ -2203,16 +2908,227 @@ def person_px_at_altitude(alt_m, hfov_deg=CAMERA_HFOV_DEG, mode=CAMERA_MODE):
     path.write_text(code)
 
 
+def check_pi_runtime_config(cfg_path: Path) -> dict:
+    """Validate the generated Pi runtime module by loading and exercising it.
+
+    Raises are avoided here; the caller decides (rank 0) whether a failed check
+    aborts the export. Verifies that the exported constants match this run's
+    deployment settings and that letterbox/boxes_to_camera are consistent.
+    """
+    import numpy as np
+    H, W = int(DEPLOY_IMGSZ[0]), int(DEPLOY_IMGSZ[1])
+    lb = letterbox_info()
+    res = {"ok": False, "reasons": [], "constants": {}}
+    try:
+        src = Path(cfg_path).read_text()
+        code = compile(src, str(cfg_path), "exec")
+        ns = {"__name__": "pi_runtime_config_check"}
+        exec(code, ns)
+    except Exception as e:
+        res["reasons"].append(f"cannot load: {type(e).__name__}: {e}")
+        return res
+    checks = [
+        ("CAM_W", int(CAM_W)), ("CAM_H", int(CAM_H)),
+        ("INPUT_H", H), ("INPUT_W", W),
+        ("NUM_CLASSES", 1),
+        ("NUM_CANDIDATES", int(expected_candidates())),
+        ("SCALE", lb["scale"]),
+        ("PAD_LEFT", lb["pad_left"]), ("PAD_TOP", lb["pad_top"]),
+        ("PAD_VALUE", lb["pad_value"]),
+        ("RESIZED_W", lb["resized_wh"][0]), ("RESIZED_H", lb["resized_wh"][1]),
+    ]
+    for key, want in checks:
+        got = ns.get(key)
+        res["constants"][key] = got
+        if got != want:
+            res["reasons"].append(f"{key}={got!r} != {want!r}")
+    got_strides = ns.get("DETECT_STRIDES")
+    res["constants"]["DETECT_STRIDES"] = got_strides
+    if list(got_strides or []) != list(detect_strides()):
+        res["reasons"].append(f"DETECT_STRIDES={got_strides!r} != {detect_strides()!r}")
+    if ns.get("CAMERA_MODE") != CAMERA_MODE:
+        res["reasons"].append(f"CAMERA_MODE={ns.get('CAMERA_MODE')!r} != {CAMERA_MODE!r}")
+    try:
+        import cv2
+        frame = np.zeros((CAM_H, CAM_W, 3), np.uint8)
+        frame[:, :] = (1, 2, 3)
+        out = ns["letterbox"](frame)
+        if tuple(out.shape) != (H, W, 3):
+            res["reasons"].append(f"letterbox shape {tuple(out.shape)} != {(H, W, 3)}")
+        rw, rh = lb["resized_wh"]
+        expected = np.full((H, W, 3), lb["pad_value"], np.uint8)
+        expected[lb["pad_top"]:lb["pad_top"] + rh,
+                 lb["pad_left"]:lb["pad_left"] + rw] = cv2.resize(frame, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        if not np.array_equal(out, expected):
+            res["reasons"].append("letterbox output does not match cv2.resize + padding")
+        back = ns["boxes_to_camera"]([[lb["pad_left"], lb["pad_top"],
+                                       lb["pad_left"] + rw, lb["pad_top"] + rh]])
+        if not np.allclose(back, [[0.0, 0.0, float(CAM_W), float(CAM_H)]], atol=1.0):
+            res["reasons"].append(f"boxes_to_camera round-trip {back.tolist()} != [[0,0,{CAM_W},{CAM_H}]]")
+        px = ns["person_px_at_altitude"](10.0)
+        if not (isinstance(px, (int, float)) and np.isfinite(px) and px > 0):
+            res["reasons"].append(f"person_px_at_altitude(10) invalid: {px!r}")
+    except Exception as e:
+        res["reasons"].append(f"runtime helper failed: {type(e).__name__}: {e}")
+    res["ok"] = not res["reasons"]
+    return res
+
+
 def check_onnx_candidates(onnx_path: Path) -> dict:
-    """[B4] Verify that the exported output has the expected number of candidates (strides sanity)."""
+    """[B4] Verify ONNX I/O shape, output count/names, and a reference parity pass.
+
+    Audit fix (Medium): the old check only inspected output[0]'s last dim. Now:
+      - checker.check_model()
+      - exactly one output, shape (1, 4+nc, expected_candidates)
+      - input shape (1, 3, H, W) at DEPLOY_IMGSZ
+      - output name is recorded; optional onnx.reference parity pass on a zero image
+        (finite output of the exact expected shape).
+    """
     import onnx
-    m = onnx.load(str(onnx_path))
-    dims = [d.dim_value for d in m.graph.output[0].type.tensor_type.shape.dim]
+    import numpy as np
+
+    H, W = DEPLOY_IMGSZ
     expect = expected_candidates()
-    ok = bool(dims) and dims[-1] == expect
-    print(f"[Export check] ONNX output shape {dims}; expected last dim {expect} "
-          f"(strides {detect_strides()}) -> {'OK' if ok else 'MISMATCH - check strides / end2end'}")
-    return dict(onnx_output_shape=dims, expected_candidates=expect, ok=ok)
+    nc = 1
+    m = onnx.load(str(onnx_path))
+    onnx.checker.check_model(m)
+
+    def _dims(vi):
+        out = []
+        for d in vi.type.tensor_type.shape.dim:
+            if d.HasField("dim_value") and d.dim_value > 0:
+                out.append(int(d.dim_value))
+            elif d.HasField("dim_param") and d.dim_param:
+                out.append(str(d.dim_param))
+            else:
+                out.append(-1)
+        return out
+
+    in_shapes = [_dims(i) for i in m.graph.input]
+    out_shapes = [_dims(o) for o in m.graph.output]
+    out_names = [o.name for o in m.graph.output]
+    in_names = [i.name for i in m.graph.input]
+    reasons = []
+    if len(out_shapes) != 1:
+        reasons.append(f"expected 1 output, got {len(out_shapes)}")
+    out0 = out_shapes[0] if out_shapes else []
+    if len(out0) != 3:
+        reasons.append(f"output rank {len(out0)} != 3")
+    else:
+        if out0[-1] != expect:
+            reasons.append(f"anchors {out0[-1]} != {expect}")
+        if out0[1] != 4 + nc:
+            reasons.append(f"channels {out0[1]} != {4 + nc}")
+        if isinstance(out0[0], int) and out0[0] != 1:
+            reasons.append(f"batch {out0[0]} != 1")
+    in0 = in_shapes[0] if in_shapes else []
+    if len(in0) != 4 or in0[1:] != [3, H, W] or (isinstance(in0[0], int) and in0[0] != 1):
+        reasons.append(f"input shape {in0} != [1, 3, {H}, {W}]")
+
+    parity = {"ran": False, "ok": None, "error": ""}
+    try:
+        from onnx.reference import ReferenceEvaluator
+        x = np.zeros((1, 3, H, W), dtype=np.float32)
+        y = ReferenceEvaluator(m).run(None, {in_names[0]: x})[0]
+        parity["ran"] = True
+        parity["ok"] = bool(tuple(y.shape) == (1, 4 + nc, expect) and np.isfinite(y).all())
+        if not parity["ok"]:
+            reasons.append(f"reference output shape/finite failed: {tuple(y.shape)}")
+    except Exception as e:
+        parity["error"] = f"ReferenceEvaluator unavailable/failed: {e}"
+
+    ok = not reasons
+    print(f"[Export check] ONNX in={in_shapes} out={out_shapes} names={out_names} "
+          f"expected=(1,{4 + nc},{expect}); parity={parity.get('ok')} -> {'OK' if ok else 'MISMATCH: ' + '; '.join(reasons)}")
+    return dict(onnx_input_shape=in_shapes, onnx_output_shape=out_shapes[0] if out_shapes else [],
+                onnx_input_names=in_names, onnx_output_names=out_names,
+                expected_candidates=expect, parity=parity, ok=ok, reasons=reasons)
+
+
+def check_ncnn_export(ncnn_dir: Path) -> dict:
+    """Inspect the exported NCNN .param/.bin and run a real CPU ncnn forward.
+
+    Audit checks: the previous version only looked for a hardcoded "output0"
+    substring, but PNNX names the final blob ``out0``. This parses the .param
+    graph properly (header counts + last layer's output top), then loads the
+    pair through the ncnn Python API and verifies the output is finite with
+    shape (4 + nc, NUM_CANDIDATES) (ncnn drops the batch dimension).
+    """
+    import numpy as np
+
+    H, W = DEPLOY_IMGSZ
+    expect = expected_candidates()
+    channels = 4 + 1
+    params = sorted(ncnn_dir.rglob("*.param"))
+    bins = sorted(ncnn_dir.rglob("*.bin"))
+    res = dict(param=[str(p.relative_to(ncnn_dir)) for p in params],
+               bin=[str(b.relative_to(ncnn_dir)) for b in bins],
+               param_bytes=0, bin_bytes=0, output_blob="", layer_count=0,
+               runtime=dict(ran=False, ok=False, shape=None, error=""),
+               ok=False, reasons=[])
+    if not params or not bins:
+        res["reasons"].append("missing .param/.bin files")
+        return res
+    p0, b0 = params[0], bins[0]
+    txt = p0.read_text(errors="replace")
+    res["param_bytes"] = p0.stat().st_size
+    res["bin_bytes"] = b0.stat().st_size
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    if len(lines) < 3 or lines[0] != "7767517":
+        res["reasons"].append("bad .param header (expected magic 7767517)")
+        res["ok"] = False
+        return res
+    try:
+        hdr_layers, hdr_blobs = (int(x) for x in lines[1].split()[:2])
+    except Exception:
+        hdr_layers = hdr_blobs = -1
+        res["reasons"].append(f"bad .param layer/blob header: {lines[1]!r}")
+    res["layer_count"] = max(0, len(lines) - 2)
+    if hdr_layers != res["layer_count"]:
+        res["reasons"].append(f"header layer count {hdr_layers} != parsed {res['layer_count']}")
+    # Last layer: Type Name bottom_count top_count bottoms... tops... params...
+    try:
+        tok = lines[-1].split()
+        n_bot, n_top = int(tok[2]), int(tok[3])
+        tops = tok[4 + n_bot:4 + n_bot + n_top]
+        res["output_blob"] = tops[-1] if tops else ""
+    except Exception as e:
+        res["reasons"].append(f"cannot parse last .param layer: {e}")
+    if not res["output_blob"]:
+        res["reasons"].append("no output blob on last .param layer")
+    if res["param_bytes"] < 200:
+        res["reasons"].append("param file too small")
+    if res["bin_bytes"] < 100_000:
+        res["reasons"].append(f"bin file too small ({res['bin_bytes']} bytes)")
+    if res["output_blob"]:
+        try:
+            import ncnn
+            net = ncnn.Net()
+            net.opt.num_threads = 2
+            if net.load_param(str(p0)) != 0:
+                raise RuntimeError("ncnn load_param failed")
+            if net.load_model(str(b0)) != 0:
+                raise RuntimeError("ncnn load_model failed")
+            dummy = np.zeros((3, H, W), dtype=np.float32)
+            with net.create_extractor() as ex:
+                ex.input("in0", ncnn.Mat(dummy).clone())
+                ret, out = ex.extract(res["output_blob"])
+            arr = np.array(out)
+            res["runtime"].update(ran=True, shape=list(arr.shape))
+            ok_shape = (arr.ndim == 2 and tuple(arr.shape) == (channels, expect)) or \
+                       (arr.ndim == 3 and tuple(arr.shape) == (1, channels, expect))
+            if ret != 0:
+                res["reasons"].append(f"ncnn extract {res['output_blob']} returned {ret}")
+            if not ok_shape:
+                res["reasons"].append(f"ncnn output shape {tuple(arr.shape)} != ({channels}, {expect})")
+            if not np.isfinite(arr).all():
+                res["reasons"].append("ncnn output contains non-finite values")
+            res["runtime"]["ok"] = bool(ret == 0 and ok_shape and np.isfinite(arr).all())
+        except Exception as e:
+            res["runtime"]["error"] = f"{type(e).__name__}: {e}"
+            res["reasons"].append(f"ncnn runtime check failed: {res['runtime']['error']}")
+    res["ok"] = not res["reasons"]
+    return res
 
 
 def export_detector(best_pt: Path, merged_yaml: str, student_metrics: dict) -> None:
@@ -2220,94 +3136,141 @@ def export_detector(best_pt: Path, merged_yaml: str, student_metrics: dict) -> N
     from ultralytics.cfg import DEFAULT_CFG_DICT
     import onnx
 
-    DETECTOR_DIR.mkdir(parents=True, exist_ok=True)
-    best = YOLO(str(best_pt))
-    H, W = DEPLOY_IMGSZ
-    stem = f"person_{Path(STUDENT_WEIGHTS).stem}_{H}x{W}_{DEPLOY_PROFILE}"
-    files = {}
+    # Audit fix H3: only rank 0 exports/writes the shared output dir. Followers
+    # wait in ONE broadcast_object_list(src=0) at the end. Rank 0 always enters
+    # it (even after an exception) and broadcasts its error, so a failed export
+    # can never leave the other ranks hung at an unmatched barrier.
+    dist, rank, world = _ddp_rank_world()
+    ddp = dist is not None and dist.is_initialized() and world > 1
+    if ddp and rank != 0:
+        status = [None]
+        dist.broadcast_object_list(status, src=0)
+        if status[0]:
+            raise RuntimeError(f"[Export] rank 0 export failed: {status[0]}")
+        print("[Export] rank 0 finished export; followers exiting export_detector", flush=True)
+        return
 
-    shutil.copy2(best_pt, DETECTOR_DIR / "student_best.pt")
-    files["pytorch"] = "student_best.pt"
+    err = None
+    try:
+        DETECTOR_DIR.mkdir(parents=True, exist_ok=True)
+        best = YOLO(str(best_pt))
+        H, W = DEPLOY_IMGSZ
+        stem = f"person_{Path(STUDENT_WEIGHTS).stem}_{H}x{W}_{DEPLOY_PROFILE}"
+        files = {}
+        shutil.copy2(best_pt, DETECTOR_DIR / "student_best.pt")
+        files["pytorch"] = "student_best.pt"
 
-    kw = dict(
-        format="onnx", imgsz=DEPLOY_IMGSZ, opset=17, simplify=True, dynamic=False, batch=1,
-        **precision_kwargs(False),
-    )
-    if "end2end" in DEFAULT_CFG_DICT:
-        kw["end2end"] = False
-    onnx_src = Path(best.export(**kw))
-    onnx_path = DETECTOR_DIR / f"{stem}.onnx"
-    shutil.copy2(onnx_src, onnx_path)
-    onnx.checker.check_model(onnx.load(str(onnx_path)))
-    files["onnx_fp32"] = onnx_path.name
-    onnx_check = check_onnx_candidates(onnx_path)
-
-    if EXPORT_ORT_OPTIMIZED:
+        # Only invoke onnxslim if it is already installed; YOLO_AUTOINSTALL=false also
+        # blocks the implicit pip install path.
         try:
-            import onnxruntime as ort
-            so = ort.SessionOptions()
-            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
-            ort_path = DETECTOR_DIR / f"{stem}_ort.onnx"
-            so.optimized_model_filepath = str(ort_path)
-            ort.InferenceSession(str(onnx_path), so, providers=["CPUExecutionProvider"])
-            files["onnx_ort_optimized"] = ort_path.name
-        except Exception as e:
-            print("ORT optimization failed:", e)
+            import importlib.util
+            _have_onnxslim = importlib.util.find_spec("onnxslim") is not None
+        except Exception:
+            _have_onnxslim = False
+        kw = dict(
+            format="onnx", imgsz=DEPLOY_IMGSZ, opset=17, simplify=_have_onnxslim, dynamic=False, batch=1,
+            **precision_kwargs(False),
+        )
+        if "end2end" in DEFAULT_CFG_DICT:
+            kw["end2end"] = False
+        onnx_src = Path(best.export(**kw))
+        onnx_path = DETECTOR_DIR / f"{stem}.onnx"
+        shutil.copy2(onnx_src, onnx_path)
+        onnx.checker.check_model(onnx.load(str(onnx_path)))
+        files["onnx_fp32"] = onnx_path.name
+        onnx_check = check_onnx_candidates(onnx_path)
+        if not onnx_check.get("ok"):
+            raise RuntimeError(f"ONNX export check failed: {onnx_check.get('reasons')}")
 
-    if EXPORT_NCNN:
-        try:
-            ncnn_src = Path(best.export(
-                format="ncnn", imgsz=DEPLOY_IMGSZ, **precision_kwargs(True)
-            ))
-            ncnn_dst = DETECTOR_DIR / f"{stem}_ncnn_model"
-            if ncnn_dst.exists():
-                shutil.rmtree(ncnn_dst)
-            shutil.copytree(ncnn_src, ncnn_dst)
-            files["ncnn"] = ncnn_dst.name
-            print("\n>>> NCNN model exported to:", ncnn_dst)
-            print(f"    [PRIMARY RUNTIME FOR PI 5: ARM NEON + FP16 storage. "
-                  f"Estimated {RESOLUTION_PROFILES[DEPLOY_PROFILE]['pi5_fps']} - "
-                  f"BENCHMARK ON TARGET BEFORE PRODUCTION]")
-        except Exception as e:
-            print("NCNN export failed:", e)
+        if EXPORT_ORT_OPTIMIZED:
+            try:
+                import onnxruntime as ort
+                so = ort.SessionOptions()
+                so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+                ort_path = DETECTOR_DIR / f"{stem}_ort.onnx"
+                so.optimized_model_filepath = str(ort_path)
+                ort.InferenceSession(str(onnx_path), so, providers=["CPUExecutionProvider"])
+                files["onnx_ort_optimized"] = ort_path.name
+            except Exception as e:
+                print("ORT optimization failed:", e)
 
-    cfg_path = DETECTOR_DIR / "pi_runtime_config.py"
-    write_pi_runtime_config(cfg_path)
-    files["pi_runtime_config"] = cfg_path.name
-    print(f">>> Pi runtime config written: {cfg_path}  (copy it next to your Pi script)")
+        ncnn_check = None
+        if EXPORT_NCNN:
+            try:
+                ncnn_src = Path(best.export(
+                    format="ncnn", imgsz=DEPLOY_IMGSZ, **precision_kwargs(True)
+                ))
+                ncnn_dst = DETECTOR_DIR / f"{stem}_ncnn_model"
+                if ncnn_dst.exists():
+                    shutil.rmtree(ncnn_dst)
+                shutil.copytree(ncnn_src, ncnn_dst)
+                ncnn_check = check_ncnn_export(ncnn_dst)
+                print(f"[Export check] NCNN layers={ncnn_check['layer_count']} "
+                      f"param={ncnn_check['param_bytes']}B bin={ncnn_check['bin_bytes']}B "
+                      f"output={ncnn_check['output_blob']} runtime={ncnn_check['runtime']} -> "
+                      f"{'OK' if ncnn_check['ok'] else 'FAIL: ' + '; '.join(ncnn_check['reasons'])}")
+                if not ncnn_check["ok"]:
+                    raise RuntimeError(f"NCNN export check failed: {ncnn_check['reasons']}")
+                files["ncnn"] = ncnn_dst.name
+                print("\n>>> NCNN model exported to:", ncnn_dst)
+                print(f"    [PRIMARY RUNTIME FOR PI 5: ARM NEON + FP16 storage. "
+                      f"Estimated {RESOLUTION_PROFILES[DEPLOY_PROFILE]['pi5_fps']} - "
+                      f"BENCHMARK ON TARGET BEFORE PRODUCTION]")
+            except Exception as e:
+                print("NCNN export failed:", e)
+                raise RuntimeError(f"NCNN export failed: {e}") from e
 
-    info = dict(
-        profile=DEPLOY_PROFILE,
-        profile_details=RESOLUTION_PROFILES[DEPLOY_PROFILE],
-        student=STUDENT_WEIGHTS,
-        teacher=TEACHER_WEIGHTS,
-        online_kd_enabled=ENABLE_ONLINE_KD,
-        kd_teacher_imgsz=KD_TEACHER_IMGSZ,
-        sahi_slicing_enabled=ENABLE_SAHI_SLICING,
-        sahi_zoom=SLICE_ZOOM,
-        extra_datasets=[str(p) for p in EXTRA_DATASETS],
-        keep_names=sorted(KEEP_NAMES),
-        camera_mode=CAMERA_MODE,
-        detect_strides=detect_strides(),
-        onnx_check=onnx_check,
-        range_feasibility=range_feasibility(verbose=False),
-        files=files,
-        letterbox=letterbox_info(),
-        student_metrics=student_metrics,
-        pi_recommendations=[
-            f"Profile '{DEPLOY_PROFILE}': {DEPLOY_IMGSZ} estimated at {RESOLUTION_PROFILES[DEPLOY_PROFILE]['pi5_fps']}. "
-            f"MEASURE on the target Pi 5 before trusting this number.",
-            "Import pi_runtime_config.py: letterbox() the 1280x720 frame (never stretch), then "
-            "boxes_to_camera() on the detections.",
-            f"Detect strides are {detect_strides()} - use them if you decode raw NCNN head outputs yourself.",
-            "Use NCNN on Raspberry Pi 5 (Cortex-A76); set net.opt.num_threads = 4 on 64-bit Raspberry Pi OS. "
-            "(A76 has no native FP16 arithmetic: FP16 storage saves memory/bandwidth, not compute.)",
-            "ReID is only reliable up to ~10-15 m altitude; above that rely on ByteTrack motion/IoU. "
-            "Gate OSNet ReID to new track initialization and occlusion recovery (every ~5 frames).",
-            "See range_feasibility for the person pixel size per altitude with your lens.",
-        ],
-    )
-    (DETECTOR_DIR / "deploy_info.json").write_text(json.dumps(info, indent=2))
+        cfg_path = DETECTOR_DIR / "pi_runtime_config.py"
+        write_pi_runtime_config(cfg_path)
+        pi_check = check_pi_runtime_config(cfg_path)
+        print(f"[Export check] Pi runtime config {cfg_path.name}: "
+              f"{'OK' if pi_check['ok'] else 'FAIL: ' + '; '.join(pi_check['reasons'])}")
+        if not pi_check["ok"]:
+            raise RuntimeError(f"Pi runtime config check failed: {pi_check['reasons']}")
+        files["pi_runtime_config"] = cfg_path.name
+        print(f">>> Pi runtime config written: {cfg_path}  (copy it next to your Pi script)")
+
+        info = dict(
+            profile=DEPLOY_PROFILE,
+            profile_details=RESOLUTION_PROFILES[DEPLOY_PROFILE],
+            student=STUDENT_WEIGHTS,
+            teacher=TEACHER_WEIGHTS,
+            online_kd_enabled=ENABLE_ONLINE_KD,
+            kd_teacher_imgsz=KD_TEACHER_IMGSZ,
+            sahi_slicing_enabled=ENABLE_SAHI_SLICING,
+            sahi_zoom=SLICE_ZOOM,
+            extra_datasets=[str(p) for p in EXTRA_DATASETS],
+            keep_names=sorted(KEEP_NAMES),
+            camera_mode=CAMERA_MODE,
+            detect_strides=detect_strides(),
+            onnx_check=onnx_check,
+            ncnn_check=ncnn_check,
+            pi_check=pi_check,
+            range_feasibility=range_feasibility(verbose=False),
+            files=files,
+            letterbox=letterbox_info(),
+            student_metrics=student_metrics,
+            pi_recommendations=[
+                f"Profile '{DEPLOY_PROFILE}': {DEPLOY_IMGSZ} estimated at {RESOLUTION_PROFILES[DEPLOY_PROFILE]['pi5_fps']}. "
+                f"MEASURE on the target Pi 5 before trusting this number.",
+                "Import pi_runtime_config.py: letterbox() the 1280x720 frame (never stretch), then "
+                "boxes_to_camera() on the detections.",
+                f"Detect strides are {detect_strides()} - use them if you decode raw NCNN head outputs yourself.",
+                "Use NCNN on Raspberry Pi 5 (Cortex-A76); set net.opt.num_threads = 4 on 64-bit Raspberry Pi OS. "
+                "(A76 has no native FP16 arithmetic: FP16 storage saves memory/bandwidth, not compute.)",
+                "ReID is only reliable up to ~10-15 m altitude; above that rely on ByteTrack motion/IoU. "
+                "Gate OSNet ReID to new track initialization and occlusion recovery (every ~5 frames).",
+                "See range_feasibility for the person pixel size per altitude with your lens.",
+            ],
+        )
+        (DETECTOR_DIR / "deploy_info.json").write_text(json.dumps(info, indent=2))
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        print(f"[Export] ERROR on rank 0: {err}", flush=True)
+    if ddp:
+        dist.broadcast_object_list([err], src=0)
+    if err:
+        raise RuntimeError(f"[Export] export_detector failed: {err}")
 
 
 # ====================================================================== DETECTOR PIPELINE
@@ -2315,6 +3278,8 @@ def run_detector_pipeline(device) -> None:
     import torch
     from ultralytics import YOLO
 
+    dist, rank, world = _ddp_rank_world()
+    ddp = dist is not None and dist.is_initialized() and world > 1
     folders = download_all()
     data_yaml, has_test, per_source = merge_datasets(folders)
 
@@ -2329,7 +3294,10 @@ def run_detector_pipeline(device) -> None:
             teacher_ready = True
         elif ALLOW_UNSIGNED_TEACHER:
             teacher_ready = True
-            sig_path.write_text(json.dumps(sig, indent=2))
+            if rank == 0 or world <= 1:
+                _tmp = sig_path.with_name(f".dataset_signature.{os.getpid()}.tmp")
+                _tmp.write_text(json.dumps(sig, indent=2))
+                os.replace(_tmp, sig_path)
             print(f"[Teacher] --trust-teacher: accepted {TEACHER_CKPT} and wrote its dataset signature.")
         else:
             why = "no dataset_signature.json" if not sig_path.exists() else "dataset/class definition changed"
@@ -2347,7 +3315,8 @@ def run_detector_pipeline(device) -> None:
         teacher_pt = Path(TEACHER_CKPT)
         print(f"Found valid trained teacher checkpoint at: {teacher_pt}")
     else:
-        t_batch = int(os.environ.get("TEACHER_BATCH_OVERRIDE", TEACHER_BATCH)) if device == 0 else 1
+        # H8: batch must be identical on every rank; DDP splits the global batch itself.
+        t_batch = int(os.environ.get("TEACHER_BATCH_OVERRIDE", TEACHER_BATCH))
         t_imgsz = int(os.environ.get("TEACHER_IMGSZ_OVERRIDE", TEACHER_IMGSZ))
         t_cache = choose_cache(0, t_imgsz, mode=DATASET_CACHE,
                                est_decoded_bytes=estimate_decoded_bytes(DATA_DIR / "merged" / "train" / "images"))
@@ -2358,11 +3327,24 @@ def run_detector_pipeline(device) -> None:
         resume_epoch = -1
         if last_pt.exists():
             try:
-                _ck = torch.load(str(last_pt), map_location="cpu", weights_only=False)
-                resume_epoch = int(_ck.get("epoch", -1))
-                del _ck
+                # Low audit: do not unpickle an arbitrary checkpoint just to read metadata.
+                # Ultralytics writes args.yaml next to weights/ for exactly this purpose.
+                _args_yaml = last_pt.parent.parent / "args.yaml"
+                _meta = yaml.safe_load(_args_yaml.read_text()) if _args_yaml.exists() else {}
+                _meta = _meta if isinstance(_meta, dict) else {}
+                resume_epoch = 0
+                _ck_imgsz = _meta.get("imgsz")
+                _ck_batch = _meta.get("batch")
+                if _ck_imgsz is not None:
+                    _ck_imgsz_max = int(max(_ck_imgsz)) if isinstance(_ck_imgsz, (list, tuple)) else int(_ck_imgsz)
+                    if _ck_imgsz_max != int(t_imgsz):
+                        print(f"[Teacher] REJECTING resume: checkpoint imgsz={_ck_imgsz_max} != current imgsz={t_imgsz}")
+                        resume_epoch = -1
+                if resume_epoch >= 0 and _ck_batch is not None and int(_ck_batch) != int(t_batch):
+                    print(f"[Teacher] WARNING: checkpoint batch={_ck_batch} != current per-rank batch={t_batch}; "
+                          f"Ultralytics restores the checkpoint's own batch on resume")
             except Exception as e:
-                print(f"[Teacher] could not read checkpoint epoch from {last_pt}: {e}")
+                print(f"[Teacher] could not read checkpoint metadata from {last_pt}: {e}")
                 resume_epoch = -1
         if 0 <= resume_epoch < TEACHER_EPOCHS:
             print(f"\n[Teacher] Resuming training from {last_pt} at epoch {resume_epoch + 1} "
@@ -2384,7 +3366,10 @@ def run_detector_pipeline(device) -> None:
             ))
         teacher_pt = Path(teacher.trainer.best) if Path(teacher.trainer.best).exists() else Path(teacher.trainer.last)
         sig_dir = teacher_pt.parent.parent
-        (sig_dir / "dataset_signature.json").write_text(json.dumps(sig, indent=2))
+        if rank == 0 or world <= 1:
+            _tmp = sig_dir / f".dataset_signature.{os.getpid()}.tmp"
+            _tmp.write_text(json.dumps(sig, indent=2))
+            os.replace(_tmp, sig_dir / "dataset_signature.json")
         print(f"[Teacher] saved dataset signature -> {sig_dir / 'dataset_signature.json'}")
         free_gpu()
 
@@ -2411,8 +3396,10 @@ def run_detector_pipeline(device) -> None:
 
     # 3. STUDENT
     if USE_CUSTOM_P2_STUDENT:
-        p2_yaml = build_p2_student_yaml(STUDENT_WEIGHTS)
-        student = YOLO(str(p2_yaml)).load(STUDENT_WEIGHTS)
+        p2_yaml = build_p2_student_yaml()
+        student = YOLO(str(p2_yaml))
+        log_state_dict_transfer(student.model, STUDENT_WEIGHTS, tag="student")
+        student = student.load(STUDENT_WEIGHTS)
         print(f"\nInitialized custom P2{'/P5' if USE_P5_HEAD else ''} small-person student "
               f"from {p2_yaml.name} + {STUDENT_WEIGHTS} (detect strides {detect_strides()})")
     else:
@@ -2430,7 +3417,8 @@ def run_detector_pipeline(device) -> None:
             student.add_callback(event_name, cb_fn)
         print(f"[Overfit Guard] armed: window={OVERFIT_WINDOW} epochs, active after epoch {OVERFIT_MIN_EPOCHS}")
 
-    s_batch = STUDENT_BATCH if device == 0 else max(1, STUDENT_BATCH // 2)
+    # H8: identical global batch on every rank (DDP divides by world_size itself).
+    s_batch = int(STUDENT_BATCH)
     close_mosaic_epochs = min(25, max(15, int(EPOCHS * 0.10)))
     print(
         f"\nTraining STUDENT at imgsz={IMGSZ} (profile: {DEPLOY_PROFILE}, "
@@ -2463,9 +3451,24 @@ def run_detector_pipeline(device) -> None:
         ft_best = Path(ft_student.trainer.best)
         del ft_student
         free_gpu()
-        if ft_best.exists():
-            base_map = quick_val_map(student_pt, data_yaml)
-            ft_map = quick_val_map(ft_best, data_yaml)
+        # All ranks join the quick_val_map broadcasts; rank 0 makes the final path
+        # choice and broadcasts it (followers may not see the fresh file yet).
+        base_map = quick_val_map(student_pt, data_yaml)
+        ft_map = quick_val_map(ft_best, data_yaml)
+        if ddp:
+            choice = [str(student_pt)]
+            if rank == 0:
+                if ft_map > base_map:
+                    choice = [str(ft_best)]
+                print(f"[Rect FT] val mAP50-95: before={base_map:.4f}  after={ft_map:.4f}")
+                print("[Rect FT] fine-tuned checkpoint is better -> using it." if ft_map > base_map
+                      else "[Rect FT] fine-tune did not improve -> keeping the pre-fine-tune checkpoint.")
+            dist_choice = [None]
+            if rank == 0:
+                dist_choice = choice
+            dist.broadcast_object_list(dist_choice, src=0)
+            student_pt = Path(dist_choice[0])
+        else:
             print(f"[Rect FT] val mAP50-95: before={base_map:.4f}  after={ft_map:.4f}")
             if ft_map > base_map:
                 student_pt = ft_best
@@ -2624,7 +3627,9 @@ def run_reid_pipeline(device) -> None:
     ckpt = ckpt_dir / "model-best.pth.tar"
     if not ckpt.exists():
         ckpt = sorted(ckpt_dir.glob("model.pth.tar-*"), key=lambda p: int(p.name.rsplit("-", 1)[1]))[-1]
-    state = torch.load(str(ckpt), map_location="cpu", weights_only=False)
+    # TorchReID checkpoints only contain tensors/primitives; never allow arbitrary
+    # pickle code execution from a weights file.
+    state = torch.load(str(ckpt), map_location="cpu", weights_only=True)
     sd = {k.replace("module.", "", 1): v for k, v in state.get("state_dict", state).items()}
     model.cpu().load_state_dict(sd, strict=False)
 
@@ -2635,6 +3640,115 @@ def run_reid_pipeline(device) -> None:
 
 
 # ====================================================================== MAIN
+def run_smoke_check(device) -> None:
+    """--dry-run: validate wiring in a few steps without training.
+
+    Checks class maps, merged splits (if already built), P2 student forward/backward
+    at the deployed rect shape with channels_last, KD head/hook pairing, ONNX export
+    candidate counts, and the KD loss-scale formula.
+    """
+    import torch
+    from ultralytics import YOLO
+
+    print("\n===== DRY RUN: smoke checks (no training) =====")
+    failures = []
+
+    def check(name, fn):
+        try:
+            detail = fn()
+            print(f"[dry-run] PASS {name}" + (f": {detail}" if detail else ""))
+        except Exception as e:
+            failures.append(name)
+            print(f"[dry-run] FAIL {name}: {e}")
+
+    def _class_maps():
+        folders = {}
+        for d in DATASETS:
+            loc = DATA_DIR / "raw" / d["tag"]
+            if (loc / "data.yaml").exists():
+                folders[d["tag"]] = loc
+        for i, extra in enumerate(EXTRA_DATASETS):
+            p = Path(extra).expanduser()
+            if (p / "data.yaml").exists():
+                folders[f"extra_{i}_{p.name}"] = p
+        if not folders:
+            raise RuntimeError(f"no dataset with data.yaml under {DATA_DIR / 'raw'}")
+        unified, maps = build_class_maps(folders)
+        if not any(maps.values()):
+            raise RuntimeError("no dataset maps a person-like class")
+        return f"unified={unified}, sources={ {t: len(m) for t, m in maps.items()} }"
+
+    def _merged_splits():
+        y = DATA_DIR / "merged" / "data_merged.yaml"
+        if not y.exists():
+            return "merged dataset not built yet - skipped (built on the first real run)"
+        cfg = yaml.safe_load(y.read_text())
+        base = Path(cfg["path"])
+        for key in ("train", "val"):
+            rel = cfg.get(key)
+            if rel is None:
+                raise RuntimeError(f"{y.name} has no '{key}' entry")
+            p = Path(rel) if Path(rel).is_absolute() else base / rel
+            if not p.exists():
+                raise RuntimeError(f"{key} images missing: {p}")
+        return str(y)
+
+    def _p2_fw_bw():
+        y = build_p2_student_yaml()
+        model = YOLO(str(y)).model.to(device if torch.cuda.is_available() else "cpu")
+        H, W = DEPLOY_IMGSZ
+        x = torch.zeros(2, 3, H, W, device=next(model.parameters()).device)
+        x = x.contiguous(memory_format=torch.channels_last)
+        model.train()
+        out = model(x)
+        head = out[1] if isinstance(out, tuple) else out
+        maps = _head_to_scale_maps(head, strict=True)
+        if not maps:
+            raise RuntimeError("Detect head produced no scale maps")
+        loss = sum(m.float().pow(2).mean() for m in maps)
+        loss.backward()
+        n_grad = sum(1 for p in model.parameters() if p.grad is not None)
+        model.zero_grad(set_to_none=True)
+        return f"input {tuple(x.shape[2:])} rect+channels_last, {len(maps)} head scales, {n_grad} params with grads"
+
+    def _kd_pairing():
+        s = YOLO(str(build_p2_student_yaml())).model
+        t = YOLO(TEACHER_CKPT if Path(TEACHER_CKPT).exists() else TEACHER_WEIGHTS).model
+        dev = next(s.parameters()).device
+        pairs, _meta = detect_kd_layer_pairs(s, t, kd_scale=1.0, verbose=False)
+        if not pairs:
+            raise RuntimeError("no KD layer pairs detected")
+        s_ch, t_ch = _probe_kd_channels(s, t, pairs, dev, DEPLOY_IMGSZ, 1.0)
+        if not s_ch or any(c is None for c in list(s_ch) + list(t_ch)):
+            raise RuntimeError(f"channel probe incomplete: student={s_ch} teacher={t_ch}")
+        return f"{len(pairs)} pairs, first channels s={s_ch[0]} t={t_ch[0]}"
+
+    def _onnx_candidates():
+        n = expected_candidates()
+        if n <= 0:
+            raise RuntimeError("expected_candidates() returned 0")
+        info = letterbox_info()
+        return f"{n} candidates at {DEPLOY_IMGSZ}, zero_padding={info['zero_padding']}"
+
+    def _kd_scale():
+        assert kd_scale_factor(4, 1) == 4.0
+        assert kd_scale_factor(4, 2) == 8.0
+        assert kd_scale_factor(16, 4) == 64.0
+        assert kd_scale_factor(0, 3) == 0.0
+        return "kd_scale_factor(batch, every_n) = batch * every_n"
+
+    check("class maps", _class_maps)
+    check("merged splits", _merged_splits)
+    check("P2 student forward/backward", _p2_fw_bw)
+    check("KD hook pairing", _kd_pairing)
+    check("ONNX candidate count", _onnx_candidates)
+    check("KD loss scaling", _kd_scale)
+
+    print("===== DRY RUN " + ("FAILED: " + ", ".join(failures) if failures else "PASSED") + " =====")
+    if failures:
+        raise SystemExit(1)
+
+
 def main():
     import torch
     H, W = DEPLOY_IMGSZ
@@ -2676,8 +3790,11 @@ def main():
         os.environ.setdefault("NCCL_DEBUG", "INFO")
         os.environ.setdefault("NCCL_TIMEOUT", "30m")
     if RUN_DETECTOR:
-        run_detector_pipeline(device)
-    if RUN_REID:
+        if DRY_RUN:
+            run_smoke_check(device)
+        else:
+            run_detector_pipeline(device)
+    if RUN_REID and not DRY_RUN:
         run_reid_pipeline(device)
 
 
