@@ -1,0 +1,22 @@
+{
+  "version": 3,
+  "keep_names": [
+    "human",
+    "insan",
+    "pedestrian",
+    "people",
+    "person"
+  ],
+  "datasets": {
+    "insan": [
+      "human"
+    ],
+    "sard": [
+      "human"
+    ],
+    "visdrone": [
+      "pedestrian",
+      "people"
+    ]
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "run_name": "yolo11x_person_teacher_v2",
+  "folder": "Run 1 - 2026-12-15_16-55-54 - yolo11x_person_teacher_v2",
+  "trained_on_host": "nm-ubuntu (local source-of-truth)",
+  "best_checkpoint": {
+    "file": "weights/best.pt",
+    "mtime_local": "2026-12-15 16:55:54",
+    "epoch": 39,
+    "precision": 0.74955,
+    "recall": 0.57601,
+    "mAP50": 0.64245,
+    "mAP50_95": 0.32905
+  },
+  "last_recorded": {
+    "file": "weights/last.pt",
+    "mtime_local": "2026-12-16 10:16:57",
+    "epoch": 66,
+    "precision": 0.8584,
+    "recall": 0.40198,
+    "mAP50": 0.44812,
+    "mAP50_95": 0.24687
+  },
+  "epochs_recorded": 66,
+  "note": "Use best.pt (epoch 39). last.pt is overfit (recall collapsed). Teacher v1 is superseded due to buggy class merge."
+}

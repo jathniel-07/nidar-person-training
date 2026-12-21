@@ -1,0 +1,1 @@
+best.pt and last.pt are large (570MB each). Uploaded as GitHub Release assets (see repo Releases / run_summary.json).
