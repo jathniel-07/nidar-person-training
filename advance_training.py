@@ -146,7 +146,7 @@ def _parse_cli():
     ap.add_argument("--keep-names", default="", help="extra person class names, comma separated")
     ap.add_argument("--yes", action="store_true", help="do not prompt on unrecognised class names")
     ap.add_argument("--trust-teacher", action="store_true",
-                    help="reuse an existing teacher checkpoint even without dataset_signature.json")
+                    help="reuse an existing teacher checkpoint only when dataset_signature.json is missing")
     ap.add_argument("--cache", default=None, choices=["ram", "disk", "off"],
                     help="dataset image cache: 'ram' = load dataset images into RAM, 'disk' = file cache, "
                          "'off' = stream from disk. Default: DATASET_CACHE env var or 'ram'.")
@@ -280,6 +280,16 @@ RUN_NAME_STUDENT = f"yolo11n_person_student_{DEPLOY_PROFILE}"
 OUTPUT_DIR = BASE_DIR / "person_models"
 DETECTOR_DIR = OUTPUT_DIR / "detector"
 REID_DIR = OUTPUT_DIR / "reid"
+# Run-scoped export layout (keeps each retrain's artifacts separate):
+#   person_models/detector/<run>/{pt,onnx,ncnn}/  + deploy_info.json, pi_runtime_config.py
+# Override the run name with DETECTOR_RUN (set it to "" for the old flat layout).
+DETECTOR_RUN = os.environ.get("DETECTOR_RUN", "run2")
+
+
+def _detector_run_dirs():
+    """(run_dir, pt_dir, onnx_dir, ncnn_dir) for the current DETECTOR_DIR/DETECTOR_RUN."""
+    run_dir = (DETECTOR_DIR / DETECTOR_RUN) if DETECTOR_RUN else DETECTOR_DIR
+    return run_dir, run_dir / "pt", run_dir / "onnx", run_dir / "ncnn"
 
 # ====================================================================== DETECTOR CONFIG
 CAM_W, CAM_H = 1280, 720            # Native camera resolution (16:9)
@@ -300,7 +310,7 @@ TEACHER_SIGNATURE_VERSION = 3       # bump when the dataset/class logic changes 
 # --- STUDENT (Runs on Raspberry Pi 5)
 STUDENT_WEIGHTS = os.environ.get("STUDENT_WEIGHTS", str(BASE_DIR / "yolo11n.pt"))
 IMGSZ = DEPLOY_IMGSZ
-EPOCHS = 200
+EPOCHS = int(os.environ.get("STUDENT_EPOCHS_OVERRIDE", "400"))
 RECT_FINETUNE_EPOCHS = 20
 PATIENCE = 50
 STUDENT_LR0 = 0.01
@@ -1710,8 +1720,45 @@ def build_distill_once(teacher, merged_yaml: str, device) -> str:
         print(f"[Distill] --no-pseudo: GT-only training set (no teacher pseudo-labels) -> {gt_yaml}")
         return str(gt_yaml)
 
+    def _try_reuse(token_text: str) -> bool:
+        # Reuse a previous complete build when it provably matches this run's inputs
+        # (same merged train count, marker not older than the teacher checkpoint).
+        # Pseudo-labelling 22k images costs ~30 min; config relaunches must not pay it.
+        # Delete datasets/distill manually to force a rebuild.
+        try:
+            _merged_dir = Path(yaml.safe_load(Path(merged_yaml).read_text())["path"])
+            _expected = sum(1 for p in (_merged_dir / "train" / "images").iterdir()
+                            if p.is_file() and p.suffix.lower() in IMG_EXTS)
+            _have = sum(1 for p in (distill_dir / "train" / "labels").iterdir()
+                        if p.is_file() and p.suffix.lower() == ".txt") if (distill_dir / "train" / "labels").exists() else 0
+            _ckpt = getattr(teacher, "ckpt_path", None)
+            _fresh = True
+            if _ckpt and Path(_ckpt).exists():
+                _fresh = marker.exists() and marker.stat().st_mtime >= Path(_ckpt).stat().st_mtime
+            if yaml_path.exists() and marker.exists() and _expected > 0 and _have == _expected and _fresh:
+                marker.write_text(token_text)
+                print(f"[Distill] rank 0 reusing existing distill dataset ({_have} images, "
+                      f"matches merged train count) -> skipping pseudo-labelling")
+                return True
+        except Exception as e:
+            print(f"[Distill] reuse check unavailable ({e}); rebuilding")
+        return False
+
     if world <= 1:
-        return build_distill_dataset(teacher, merged_yaml, device)
+        # Single-process runs use the same reuse rule as the DDP rank-0 owner.
+        if _try_reuse(""):
+            return str(yaml_path)
+        try:
+            marker.unlink(missing_ok=True)
+            yaml_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        out = build_distill_dataset(teacher, merged_yaml, device)
+        try:
+            marker.write_text("")
+        except OSError as e:
+            print(f"[Distill] WARNING: could not write {marker}: {e}")
+        return out
 
     t_start = time.time()
     import torch
@@ -1729,27 +1776,8 @@ def build_distill_once(teacher, merged_yaml: str, device) -> str:
         token = None  # no live group yet: marker + mtime handshake below
 
     if rank == 0:
-        # Reuse a previous complete build when it provably matches this run's inputs
-        # (same merged train count, marker not older than the teacher checkpoint).
-        # Pseudo-labelling 22k images costs ~30 min; config relaunches must not pay it.
-        # Delete datasets/distill manually to force a rebuild.
-        try:
-            _merged_dir = Path(yaml.safe_load(Path(merged_yaml).read_text())["path"])
-            _expected = sum(1 for p in (_merged_dir / "train" / "images").iterdir()
-                            if p.is_file() and p.suffix.lower() in IMG_EXTS)
-            _have = sum(1 for p in (distill_dir / "train" / "labels").iterdir()
-                        if p.is_file() and p.suffix.lower() == ".txt") if (distill_dir / "train" / "labels").exists() else 0
-            _ckpt = getattr(teacher, "ckpt_path", None)
-            _fresh = True
-            if _ckpt and Path(_ckpt).exists():
-                _fresh = marker.exists() and marker.stat().st_mtime >= Path(_ckpt).stat().st_mtime
-            if yaml_path.exists() and marker.exists() and _expected > 0 and _have == _expected and _fresh:
-                marker.write_text("" if token is None else repr(token))
-                print(f"[Distill] rank 0 reusing existing distill dataset ({_have} images, "
-                      f"matches merged train count) -> skipping pseudo-labelling")
-                return str(yaml_path)
-        except Exception as e:
-            print(f"[Distill] reuse check unavailable ({e}); rebuilding")
+        if _try_reuse("" if token is None else repr(token)):
+            return str(yaml_path)
         try:
             marker.unlink(missing_ok=True)
             yaml_path.unlink(missing_ok=True)
@@ -2651,11 +2679,12 @@ def build_overfit_guard():
     def on_train_end(trainer):
         if not state["stopped"]:
             return
-        DETECTOR_DIR.mkdir(parents=True, exist_ok=True)
+        _run_dir, _pt_dir, _, _ = _detector_run_dirs()
+        _pt_dir.mkdir(parents=True, exist_ok=True)
         for tag, src in (("best", trainer.best), ("last", trainer.last)):
             src = Path(src)
             if src.exists():
-                dst = DETECTOR_DIR / f"student_overfit_stop_{tag}.pt"
+                dst = _pt_dir / f"student_overfit_stop_{tag}.pt"
                 shutil.copy2(src, dst)
                 print(f"[Overfit Guard] saved student {tag} weights -> {dst}")
 
@@ -3152,13 +3181,15 @@ def export_detector(best_pt: Path, merged_yaml: str, student_metrics: dict) -> N
 
     err = None
     try:
-        DETECTOR_DIR.mkdir(parents=True, exist_ok=True)
+        run_dir, pt_dir, onnx_dir, ncnn_dir = _detector_run_dirs()
+        for _d in (run_dir, pt_dir, onnx_dir, ncnn_dir):
+            _d.mkdir(parents=True, exist_ok=True)
         best = YOLO(str(best_pt))
         H, W = DEPLOY_IMGSZ
         stem = f"person_{Path(STUDENT_WEIGHTS).stem}_{H}x{W}_{DEPLOY_PROFILE}"
         files = {}
-        shutil.copy2(best_pt, DETECTOR_DIR / "student_best.pt")
-        files["pytorch"] = "student_best.pt"
+        shutil.copy2(best_pt, pt_dir / "student_best.pt")
+        files["pytorch"] = "pt/student_best.pt"
 
         # Only invoke onnxslim if it is already installed; YOLO_AUTOINSTALL=false also
         # blocks the implicit pip install path.
@@ -3174,10 +3205,10 @@ def export_detector(best_pt: Path, merged_yaml: str, student_metrics: dict) -> N
         if "end2end" in DEFAULT_CFG_DICT:
             kw["end2end"] = False
         onnx_src = Path(best.export(**kw))
-        onnx_path = DETECTOR_DIR / f"{stem}.onnx"
+        onnx_path = onnx_dir / f"{stem}.onnx"
         shutil.copy2(onnx_src, onnx_path)
         onnx.checker.check_model(onnx.load(str(onnx_path)))
-        files["onnx_fp32"] = onnx_path.name
+        files["onnx_fp32"] = f"onnx/{onnx_path.name}"
         onnx_check = check_onnx_candidates(onnx_path)
         if not onnx_check.get("ok"):
             raise RuntimeError(f"ONNX export check failed: {onnx_check.get('reasons')}")
@@ -3187,10 +3218,10 @@ def export_detector(best_pt: Path, merged_yaml: str, student_metrics: dict) -> N
                 import onnxruntime as ort
                 so = ort.SessionOptions()
                 so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
-                ort_path = DETECTOR_DIR / f"{stem}_ort.onnx"
+                ort_path = onnx_dir / f"{stem}_ort.onnx"
                 so.optimized_model_filepath = str(ort_path)
                 ort.InferenceSession(str(onnx_path), so, providers=["CPUExecutionProvider"])
-                files["onnx_ort_optimized"] = ort_path.name
+                files["onnx_ort_optimized"] = f"onnx/{ort_path.name}"
             except Exception as e:
                 print("ORT optimization failed:", e)
 
@@ -3200,7 +3231,7 @@ def export_detector(best_pt: Path, merged_yaml: str, student_metrics: dict) -> N
                 ncnn_src = Path(best.export(
                     format="ncnn", imgsz=DEPLOY_IMGSZ, **precision_kwargs(True)
                 ))
-                ncnn_dst = DETECTOR_DIR / f"{stem}_ncnn_model"
+                ncnn_dst = ncnn_dir / f"{stem}_ncnn_model"
                 if ncnn_dst.exists():
                     shutil.rmtree(ncnn_dst)
                 shutil.copytree(ncnn_src, ncnn_dst)
@@ -3211,7 +3242,7 @@ def export_detector(best_pt: Path, merged_yaml: str, student_metrics: dict) -> N
                       f"{'OK' if ncnn_check['ok'] else 'FAIL: ' + '; '.join(ncnn_check['reasons'])}")
                 if not ncnn_check["ok"]:
                     raise RuntimeError(f"NCNN export check failed: {ncnn_check['reasons']}")
-                files["ncnn"] = ncnn_dst.name
+                files["ncnn"] = f"ncnn/{ncnn_dst.name}"
                 print("\n>>> NCNN model exported to:", ncnn_dst)
                 print(f"    [PRIMARY RUNTIME FOR PI 5: ARM NEON + FP16 storage. "
                       f"Estimated {RESOLUTION_PROFILES[DEPLOY_PROFILE]['pi5_fps']} - "
@@ -3220,7 +3251,7 @@ def export_detector(best_pt: Path, merged_yaml: str, student_metrics: dict) -> N
                 print("NCNN export failed:", e)
                 raise RuntimeError(f"NCNN export failed: {e}") from e
 
-        cfg_path = DETECTOR_DIR / "pi_runtime_config.py"
+        cfg_path = run_dir / "pi_runtime_config.py"
         write_pi_runtime_config(cfg_path)
         pi_check = check_pi_runtime_config(cfg_path)
         print(f"[Export check] Pi runtime config {cfg_path.name}: "
@@ -3263,7 +3294,7 @@ def export_detector(best_pt: Path, merged_yaml: str, student_metrics: dict) -> N
                 "See range_feasibility for the person pixel size per altitude with your lens.",
             ],
         )
-        (DETECTOR_DIR / "deploy_info.json").write_text(json.dumps(info, indent=2))
+        (run_dir / "deploy_info.json").write_text(json.dumps(info, indent=2))
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
         print(f"[Export] ERROR on rank 0: {err}", flush=True)
@@ -3292,15 +3323,20 @@ def run_detector_pipeline(device) -> None:
     if ckpt_exists:
         if sig_path.exists() and json.loads(sig_path.read_text()) == sig:
             teacher_ready = True
-        elif ALLOW_UNSIGNED_TEACHER:
+        elif ALLOW_UNSIGNED_TEACHER and not sig_path.exists():
+            # --trust-teacher only accepts a checkpoint with NO dataset signature.
+            # A present-but-mismatched signature means the dataset/class definition
+            # changed since that checkpoint was trained; never overwrite it silently.
             teacher_ready = True
             if rank == 0 or world <= 1:
                 _tmp = sig_path.with_name(f".dataset_signature.{os.getpid()}.tmp")
                 _tmp.write_text(json.dumps(sig, indent=2))
                 os.replace(_tmp, sig_path)
-            print(f"[Teacher] --trust-teacher: accepted {TEACHER_CKPT} and wrote its dataset signature.")
+            print(f"[Teacher] --trust-teacher: accepted unsigned {TEACHER_CKPT} and wrote its dataset signature.")
         else:
             why = "no dataset_signature.json" if not sig_path.exists() else "dataset/class definition changed"
+            if sig_path.exists() and ALLOW_UNSIGNED_TEACHER:
+                why += " (--trust-teacher only accepts missing signatures; mismatched signature rejected)"
             print(f"\n[Teacher] STALE checkpoint ({why}): {TEACHER_CKPT}\n"
                   f"          It may have been trained on the old class merge. Retraining a fresh teacher "
                   f"(pass --trust-teacher to reuse it instead).")
@@ -3419,7 +3455,9 @@ def run_detector_pipeline(device) -> None:
 
     # H8: identical global batch on every rank (DDP divides by world_size itself).
     s_batch = int(STUDENT_BATCH)
-    close_mosaic_epochs = min(25, max(15, int(EPOCHS * 0.10)))
+    # 10% of the schedule before the final mosaic-off phase (15-epoch minimum);
+    # aligns with the overfit guard history reset at the same boundary.
+    close_mosaic_epochs = max(15, int(EPOCHS * 0.10))
     print(
         f"\nTraining STUDENT at imgsz={IMGSZ} (profile: {DEPLOY_PROFILE}, "
         f"batch={s_batch}, workers={STUDENT_WORKERS}, cache={cache_mode}, close_mosaic={close_mosaic_epochs}, "
@@ -3769,7 +3807,8 @@ def main():
     print(f"Expected FLOPs           : {RESOLUTION_PROFILES[DEPLOY_PROFILE]['flops']}")
     print(f"Expected Pi 5 Performance: {RESOLUTION_PROFILES[DEPLOY_PROFILE]['pi5_fps']}  (ESTIMATE - benchmark on target)")
     print(f"Student batch            : {STUDENT_BATCH}  (workers {STUDENT_WORKERS})")
-    print(f"Teacher batch            : {TEACHER_BATCH}  (workers {TEACHER_WORKERS}, run: {RUN_NAME_TEACHER})")
+    _teacher_batch_display = int(os.environ.get("TEACHER_BATCH_OVERRIDE", TEACHER_BATCH))
+    print(f"Teacher batch            : {_teacher_batch_display}  (workers {TEACHER_WORKERS}, run: {RUN_NAME_TEACHER})")
     print(f"Detect strides           : {detect_strides()}")
     print(f"Camera mode / HFOV       : {CAMERA_MODE} (flipud={FLIP_UD}) / {CAMERA_HFOV_DEG:g} deg")
     print(f"Online KD Enabled        : {ENABLE_ONLINE_KD} (teacher input {KD_TEACHER_IMGSZ}px, "

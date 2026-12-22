@@ -122,12 +122,12 @@ Dataset merge -> Teacher training -> Teacher evaluation -> Pseudo-labelling
 ### Stage 4 - Evaluation & export
 
 - `compute_recall_breakdown()` - per-size-bucket recall and crowd recall.
-- `export_detector()`:
-  - copies `student_best.pt`,
-  - exports **ONNX** (opset 17, simplified, static, batch 1, FP32),
+- `export_detector()` (writes to `person_models/detector/<run>/`, default `run2`):
+  - copies `student_best.pt` to `<run>/pt/`,
+  - exports **ONNX** (opset 17, simplified, static, batch 1, FP32) to `<run>/onnx/`,
   - checks the ONNX output's last dimension equals `expected_candidates()`,
   - optionally builds an ORT-optimized ONNX,
-  - exports **NCNN** (FP16 storage; the primary runtime for the Pi 5),
+  - exports **NCNN** (FP16 storage; the primary runtime for the Pi 5) to `<run>/ncnn/`,
   - writes **`pi_runtime_config.py`** and a `detector_report` JSON with the
     letterbox geometry, range feasibility and Pi recommendations.
 

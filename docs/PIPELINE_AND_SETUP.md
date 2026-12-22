@@ -100,7 +100,7 @@ Roboflow datasets ──► [1 Merge] ──► [2 Teacher train] ──► [3 T
                                     [7 Eval + Export ONNX/NCNN]
                                              │
                                              ▼
-                                     person_models/detector/  →  Pi 5
+                                     person_models/detector/<run>/  →  Pi 5
 ```
 
 All stages run sequentially inside one process (`run_detector_pipeline`).
@@ -222,10 +222,10 @@ earlier checkpoint is kept. Skipped automatically if the overfit guard fired.
 
 - Full val/test/per-source evaluation of the final student at deployment size.
 - Export via Ultralytics to **ONNX** and **NCNN** (Pi 5 runtime), copied to
-  `person_models/detector/` alongside `student_best.pt` and a generated
-  `pi_runtime_config.py` (letterbox geometry, strides, candidate count) so the
-  robot-side code imports exact training-time constants instead of duplicating
-  magic numbers.
+  `person_models/detector/<run>/onnx/` and `.../ncnn/` (plus `<run>/pt/student_best.pt`)
+  with a generated `pi_runtime_config.py` (letterbox geometry, strides, candidate
+  count) so the robot-side code imports exact training-time constants instead of
+  duplicating magic numbers. `<run>` defaults to `run2` (`DETECTOR_RUN` env).
 
 ## 5. How the 3-node distributed training actually works
 
@@ -391,7 +391,7 @@ Also recommended on 14 GB nodes: a 16 GB swapfile with `vm.swappiness=10`
   Or let the guardian do it — it is designed for exactly this.
 - **Where things live:** checkpoints `runs_person/*/weights/`, epoch snapshots
   `runs_person/yolo11n_person_student_max_range/snapshots/`, exports
-  `person_models/detector/`, logs `output/training.log` (+ per-worker
+  `person_models/detector/<run>/` (`run2` by default), logs `output/training.log` (+ per-worker
   `~/single_train.log` / `~/worker2_train.log`), guardian audit
   `guardian/guardian.log`, master-eval results `guardian/master_eval.log`.
 

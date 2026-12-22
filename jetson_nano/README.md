@@ -22,7 +22,7 @@ build the TensorRT engine **on the Nano** (engines are device-specific):
 
 ```bash
 # workstation:
-python3 -c "from ultralytics import YOLO; YOLO('person_models/detector/student_best.pt').export(format='onnx', half=True, imgsz=640)"
+python3 -c "from ultralytics import YOLO; YOLO('person_models/detector/run2/pt/student_best.pt').export(format='onnx', half=True, imgsz=640)"
 scp student_best.onnx nano:~/
 
 # on the Nano:

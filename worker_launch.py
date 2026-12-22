@@ -27,8 +27,13 @@ if os.environ.get("USE_SPAWN_METHOD") == "1":
 import advance_training as at
 
 # Optional speed knobs (env-driven so both ranks stay in sync):
-#   STUDENT_BATCH_OVERRIDE=16      global student batch (8/rank under DDP) @576x1024
-#   KD_TEACHER_CHUNK_OVERRIDE=4    teacher micro-batch for online KD forwards
+#   STUDENT_BATCH_OVERRIDE=24      global student batch (8/rank under 3-rank DDP) @576x1024
+#   KD_TEACHER_CHUNK_OVERRIDE=1    teacher micro-batch for online KD forwards (KD_EVERY=4)
+if os.environ.get("STUDENT_EPOCHS_OVERRIDE"):
+    at.EPOCHS = int(os.environ["STUDENT_EPOCHS_OVERRIDE"])
+    print(f"[worker] STUDENT EPOCHS overridden -> {at.EPOCHS}")
+else:
+    print(f"[worker] STUDENT EPOCHS -> {at.EPOCHS}")
 if os.environ.get("STUDENT_BATCH_OVERRIDE"):
     at.STUDENT_BATCH = int(os.environ["STUDENT_BATCH_OVERRIDE"])
     print(f"[worker] STUDENT_BATCH overridden -> {at.STUDENT_BATCH} (global; DDP splits per rank)")
@@ -46,58 +51,108 @@ if os.environ.get("DISABLE_KD"):
 
 # --- File-based per-epoch rank report (cannot deadlock) ------------------------
 # Every rank writes its train-loader numbers at epoch start and at epoch end
-# (dataset images, images per epoch, batches, optimizer steps done) to
-# output/sync/epoch<N>_rank<R>_<phase>.json and reads the other ranks' files with
-# a timeout. No collective is used, so a rank that is ahead/behind can never
-# deadlock this check - it just reports (or waits at most 120 s for a missing rank).
+# (dataset images, images per epoch, batches, optimizer steps done) and waits up
+# to 120 s for the other ranks' files. No collective is used, so a rank that is
+# ahead/behind can never deadlock this check.
+#
+# Audit fixes:
+#  - solo/world<=1 runs skip reporting entirely;
+#  - writes are scoped by run token (output/run_token), epoch, phase and rank in
+#    output/sync/<run_token>/epoch<N>_rank<R>_<phase>.json so stale files from an
+#    older launch/epoch can never satisfy a wait;
+#  - writes are atomic (tmp + os.replace) and readers validate payload token/epoch/
+#    phase/rank before accepting an entry.
 _SYNC_DIR = at.DATA_DIR.parent / "output" / "sync"
+
+
+def _sync_run_token() -> str:
+    tok = os.environ.get("NIDAR_RUN_TOKEN")
+    if not tok:
+        try:
+            tok = at._read_run_token()
+        except Exception:
+            tok = None
+    tok = (tok or "no-token").strip()
+    return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in tok)[:120] or "no-token"
+
+
 _RANK = int(os.environ.get("RANK", "0"))
 _WORLD = int(os.environ.get("WORLD_SIZE", "1"))
+_RUN_TOKEN = _sync_run_token()
 _EPOCH_NO = {"n": 0}
 _STEP_COUNT = {"n": 0}
 
 
+def _sync_path(epoch: int, rank: int, phase: str):
+    return _SYNC_DIR / _RUN_TOKEN / f"epoch{epoch}_rank{rank}_{phase}.json"
+
+
 def _report_epoch(phase, dataset_len, sampler_len, batches, steps=None):
+    if _WORLD <= 1:
+        return
     epoch = _EPOCH_NO["n"]
+    tmp_path = None
     try:
         import json
         import socket
         import time
 
-        _SYNC_DIR.mkdir(parents=True, exist_ok=True)
-        payload = {"rank": _RANK, "epoch": epoch, "phase": phase, "dataset": dataset_len,
-                   "sampler": sampler_len, "batches": batches, "steps": steps,
-                   "host": socket.gethostname(), "time": time.time()}
-        (_SYNC_DIR / f"epoch{epoch}_rank{_RANK}_{phase}.json").write_text(json.dumps(payload))
+        run_dir = _SYNC_DIR / _RUN_TOKEN
+        run_dir.mkdir(parents=True, exist_ok=True)
+        payload = {"token": _RUN_TOKEN, "rank": _RANK, "epoch": epoch, "phase": phase,
+                   "dataset": dataset_len, "sampler": sampler_len, "batches": batches,
+                   "steps": steps, "host": socket.gethostname(), "time": time.time()}
+        final_path = _sync_path(epoch, _RANK, phase)
+        tmp_path = run_dir / f".{final_path.name}.{os.getpid()}.tmp"
+        tmp_path.write_text(json.dumps(payload))
+        os.replace(tmp_path, final_path)
+        tmp_path = None
         # Wait long enough for a slower rank (first-batch compile / cold page
         # cache) to finish the same epoch; we break as soon as all ranks report.
         deadline = time.time() + 120
-        entries = []
+        entries = {}
         while time.time() < deadline:
-            entries = []
-            for p in _SYNC_DIR.glob(f"epoch{epoch}_rank*_{phase}.json"):
+            entries = {}
+            for r in range(_WORLD):
+                p = _sync_path(epoch, r, phase)
                 try:
-                    entries.append(json.loads(p.read_text()))
+                    e = json.loads(p.read_text())
                 except Exception:
-                    pass
-            if len({e.get("rank") for e in entries}) >= _WORLD:
+                    continue
+                if (e.get("token") == _RUN_TOKEN and e.get("epoch") == epoch
+                        and e.get("phase") == phase and e.get("rank") == r):
+                    entries[r] = e
+            if len(entries) >= _WORLD:
                 break
             time.sleep(2)
-        entries.sort(key=lambda e: e.get("rank", 0))
-        for e in entries:
+        ordered = [entries[r] for r in sorted(entries)]
+        for e in ordered:
             print(f"[sync] epoch {epoch} {phase} rank {e.get('rank')} ({e.get('host')}): "
                   f"dataset={e.get('dataset')} images/epoch={e.get('sampler')} "
                   f"batches={e.get('batches')} opt_steps={e.get('steps')}", flush=True)
-        if len(entries) < _WORLD:
-            print(f"[sync] epoch {epoch} {phase}: WARNING only {len(entries)}/{_WORLD} ranks reported", flush=True)
-        elif len({(e.get("sampler"), e.get("batches"), e.get("steps")) for e in entries}) > 1:
+        if len(ordered) < _WORLD:
+            print(f"[sync] epoch {epoch} {phase}: WARNING only {len(ordered)}/{_WORLD} ranks reported", flush=True)
+        # Rect training shards images contiguously by aspect-ratio batches: ranks
+        # can legitimately hold different raw sample counts when the final batch
+        # is partial (e.g. 7592/7592/7586), but the patched loader aligns all ranks
+        # to the same batch count. Compare batches/steps (the actual iteration
+        # count), not raw sampler lengths, and report per-rank counts for diagnostics.
+        elif len({(e.get("dataset"), e.get("batches"), e.get("steps")) for e in ordered}) > 1:
             print(f"[sync] epoch {epoch} {phase}: WARNING ranks DISAGREE - epoch-tail deadlock risk", flush=True)
         else:
-            print(f"[sync] epoch {epoch} {phase}: all {len(entries)} ranks agree "
-                  f"({entries[0].get('sampler')} images, {entries[0].get('batches')} batches, "
-                  f"{entries[0].get('steps')} opt steps)", flush=True)
+            samplers = "/".join(str(e.get("sampler")) for e in ordered)
+            print(f"[sync] epoch {epoch} {phase}: all {len(ordered)} ranks agree "
+                  f"({ordered[0].get('batches')} batches, {ordered[0].get('steps')} opt steps, "
+                  f"images/rank={samplers})", flush=True)
     except Exception as e:
         print(f"[sync] epoch report failed: {e}", flush=True)
+    finally:
+        if tmp_path is not None:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
 
 
 # Persistent dataloader workers (ERR-10): with persistent_workers=False the val
@@ -112,12 +167,20 @@ try:
 
     class _PersistentIDL(_OrigIDL):
         def __init__(self, *a, **k):
-            # The train loader is the one with torch's DistributedSampler; the val
-            # loader uses ContiguousDistributedSampler. InfiniteDataLoader wraps the
-            # sampler in _RepeatSampler, so unwrap before checking the type.
+            # The train loader is the one built from an augmenting dataset. With
+            # rect=True, Ultralytics disables shuffle and uses its own
+            # ContiguousDistributedSampler instead of DistributedSampler, so check
+            # both sampler types (and never mistake the non-augmenting val loader
+            # for the train loader). InfiniteDataLoader wraps the sampler in
+            # _RepeatSampler, so unwrap before checking the type.
+            _dataset = k.get("dataset")
             _sampler = k.get("sampler")
             _inner = getattr(_sampler, "sampler", _sampler)
-            self._cluster_is_train = type(_inner).__name__ == "DistributedSampler"
+            _sampler_name = type(_inner).__name__
+            self._cluster_is_train = (
+                bool(getattr(_dataset, "augment", False))
+                and _sampler_name in ("DistributedSampler", "ContiguousDistributedSampler")
+            )
             if k.get("num_workers", 0) and "persistent_workers" not in k:
                 k["persistent_workers"] = True
             super().__init__(*a, **k)
@@ -169,10 +232,12 @@ try:
             # twice on rank (-1/0) (first plain, then wrapped in TQDM). An eager
             # __iter__ would report/advance epoch state on the abandoned first call;
             # with yield from, the body runs once, when iteration actually starts.
+            # _EPOCH_NO is set from trainer.epoch in the patched BaseTrainer._model_train
+            # (not incremented here) so loader resets / OOM retries cannot drift it.
             if getattr(self, "_cluster_is_train", False):
                 sampler = getattr(self, "sampler", None)
-                _EPOCH_NO["n"] += 1
-                _STEP_COUNT["n"] = 0
+                if _EPOCH_NO["n"] <= 0:
+                    _EPOCH_NO["n"] = 1
                 _report_epoch("start", len(self.dataset), len(sampler) if sampler is not None else -1, len(self))
             yield from super().__iter__()
 
@@ -304,6 +369,16 @@ try:
 
     _orig_validate_sync = _BT.validate
     _orig_opt_step = _BT.optimizer_step
+    _orig_model_train = _BT._model_train
+
+    def _model_train_sync(self):
+        # Authoritative per-epoch sync state: BaseTrainer._do_train sets self.epoch
+        # at the top of every epoch (and again on an OOM restart), so derive the
+        # 1-based report epoch and reset the optimizer-step counter here rather
+        # than counting loader re-iterations.
+        _EPOCH_NO["n"] = int(getattr(self, "epoch", 0)) + 1
+        _STEP_COUNT["n"] = 0
+        return _orig_model_train(self)
 
     def _opt_step_counted(self):
         # One call = one synced gradient step (the DDP all-reduce point).
@@ -315,26 +390,31 @@ try:
 
     def _validate_sync(self):
         # The per-rank numbers are reported by _report_epoch() (file-based, no
-        # collective). The optional barrier makes every rank wait for the others
-        # before/after validation - but if the ranks' collective sequences are
-        # already offset it deadlocks, so it is opt-in (CLUSTER_EPOCH_BARRIER=1).
+        # collective), scoped by run token so stale files cannot satisfy waits.
+        # The optional barrier makes every rank wait for the others before/after
+        # validation - but if the ranks' collective sequences are already offset it
+        # deadlocks, so it is opt-in (CLUSTER_EPOCH_BARRIER=1).
         synced = _dist2.is_available() and _dist2.is_initialized()
         use_barrier = os.environ.get("CLUSTER_EPOCH_BARRIER", "0").strip().lower() in ("1", "true", "yes")
-        if synced and use_barrier and getattr(self, "train_loader", None) is not None:
+        has_loader = getattr(self, "train_loader", None) is not None
+        if _WORLD > 1 and synced and has_loader:
+            _EPOCH_NO["n"] = int(getattr(self, "epoch", _EPOCH_NO["n"] - 1)) + 1
             sampler = getattr(self.train_loader, "sampler", None)
             _report_epoch("end", len(self.train_loader.dataset),
                           len(sampler) if sampler is not None else -1,
                           len(self.train_loader), steps=_STEP_COUNT["n"])
+        if synced and use_barrier and has_loader:
             print("[sync] waiting for every rank to finish the train loop...", flush=True)
             _dist2.barrier()
         try:
             return _orig_validate_sync(self)
         finally:
-            if synced and use_barrier and getattr(self, "train_loader", None) is not None:
+            if synced and use_barrier and has_loader:
                 _dist2.barrier()
                 print("[sync] validation finished on all ranks", flush=True)
 
     _BT.optimizer_step = _opt_step_counted
+    _BT._model_train = _model_train_sync
     _BT.validate = _validate_sync
     print("[worker] cluster sync structure: barriers around validation")
 except Exception as _e:
