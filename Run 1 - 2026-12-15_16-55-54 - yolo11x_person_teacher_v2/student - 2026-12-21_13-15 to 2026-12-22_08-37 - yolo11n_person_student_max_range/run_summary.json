@@ -1,0 +1,29 @@
+{
+  "run_name": "yolo11n_person_student_max_range",
+  "profile": "max_range (576x1024)",
+  "trained_on_host": "nm-ubuntu",
+  "start_local": "2026-12-21 13:15",
+  "end_local": "2026-12-22 08:37",
+  "epochs_recorded": 200,
+  "epochs_planned": 200,
+  "best_epoch": 200,
+  "best_is_final": true,
+  "final": {
+    "precision": 0.5972,
+    "recall": 0.3865,
+    "mAP50": 0.422,
+    "mAP50_95": 0.1943
+  },
+  "teacher_reference": {
+    "precision": 0.75,
+    "recall": 0.576,
+    "mAP50": 0.642,
+    "mAP50_95": 0.329
+  },
+  "verdict": "No overfit (best = final epoch). Recall is the weak axis; not production-grade yet.",
+  "export": {
+    "ncnn": "export/ncnn",
+    "onnx_fp32": "export/person_yolo11n_576x1024_max_range.onnx",
+    "pi_config": "export/pi_runtime_config.py"
+  }
+}

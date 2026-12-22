@@ -21,3 +21,6 @@ Use **`weights/best.pt` (epoch 39)**. Training after epoch 39 overfits (precisio
 ## Notes
 - Dataset signature v3 (person-like classes unified to `person`: human/insan/pedestrian/people/person; sources insan/sard/visdrone).
 - The earlier `yolo11x_person_teacher` run is superseded (buggy class merge) — do not use it.
+
+## Student run (same Run 1)
+- `student - 2026-12-21_13-15 to 2026-12-22_08-37 - yolo11n_person_student_max_range/` - YOLO11n-P2 max_range, 200 epochs (2026-12-21 13:15 to 2026-12-22 08:37). Final: P 0.597 / R 0.387 / mAP50 0.422 / mAP50-95 0.194. Includes weights, ONNX, NCNN and validated Pi runtime config.
